@@ -8,6 +8,7 @@
 #include <zephyr/kernel.h>
 #include <zephyr/debug/coredump.h>
 #include <xtensa_asm2_context.h>
+#include <xtensa_internal.h>
 #include <zephyr/offsets.h>
 
 #define ARCH_HDR_VER			1
@@ -236,6 +237,28 @@ void arch_coredump_info_dump(const struct arch_esf *esf)
 		arch_blk.r.a14 = frame->blks[regs_blk_remaining].r2;
 		arch_blk.r.a15 = frame->blks[regs_blk_remaining].r3;
 	}
+
+	_xtensa_user_windows_t *uwin = xtensa_user_windows_get(bsa);
+
+	if (uwin != NULL) {
+		/* Entry from user mode: the interrupted frame keeps its stack
+		 * pointer and high registers with the user register windows.
+		 */
+		arch_blk.r.a1 = uwin->a1;
+		arch_blk.r.a4 = uwin->ar[0];
+		arch_blk.r.a5 = uwin->ar[1];
+		arch_blk.r.a6 = uwin->ar[2];
+		arch_blk.r.a7 = uwin->ar[3];
+		arch_blk.r.a8 = uwin->ar[4];
+		arch_blk.r.a9 = uwin->ar[5];
+		arch_blk.r.a10 = uwin->ar[6];
+		arch_blk.r.a11 = uwin->ar[7];
+		arch_blk.r.a12 = uwin->ar[8];
+		arch_blk.r.a13 = uwin->ar[9];
+		arch_blk.r.a14 = uwin->ar[10];
+		arch_blk.r.a15 = uwin->ar[11];
+	}
+
 	#if XCHAL_HAVE_LOOPS
 	arch_blk.r.lbeg = bsa->lbeg;
 	arch_blk.r.lend = bsa->lend;

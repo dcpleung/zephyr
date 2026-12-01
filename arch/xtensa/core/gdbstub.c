@@ -11,6 +11,7 @@
 #include <zephyr/debug/gdbstub.h>
 
 #include <xtensa_asm2_context.h>
+#include <xtensa_internal.h>
 #include <xtensa/corebits.h>
 
 static bool not_first_break;
@@ -449,8 +450,9 @@ static void copy_to_ctx(struct gdb_ctx *ctx, const struct arch_esf *stack)
 			 : "=r"(a0save));
 
 	const uint32_t *bsa = *(const int **)stack;
+	const _xtensa_user_windows_t *uwin = xtensa_user_windows_get((const void *)bsa);
 
-	if (bsa - (const uint32_t *)stack > 12) {
+	if ((uwin != NULL) || (bsa - (const uint32_t *)stack > 12)) {
 		num_laddr_regs = 16;
 	} else if (bsa - (const uint32_t *)stack > 8) {
 		num_laddr_regs = 12;
@@ -464,9 +466,14 @@ static void copy_to_ctx(struct gdb_ctx *ctx, const struct arch_esf *stack)
 	for (idx = 0; idx < num_laddr_regs; idx++) {
 		reg = &xtensa_gdb_ctx.regs[xtensa_gdb_ctx.a0_idx + idx];
 
-		if (reg->regno == SOC_GDB_REGNO_A1) {
+		if ((reg->regno == SOC_GDB_REGNO_A1) && (uwin != NULL)) {
+			reg->val = uwin->a1;
+		} else if (reg->regno == SOC_GDB_REGNO_A1) {
 			/* A1 is calculated */
 			reg->val = POINTER_TO_UINT(((char *)bsa) + sizeof(_xtensa_irq_bsa_t));
+		} else if ((uwin != NULL) && (idx >= 4)) {
+			/* Entry from user mode: A4-A15 are with the user windows */
+			reg->val = uwin->ar[idx - 4];
 		} else {
 			reg->val = bsa[reg->stack_offset / 4];
 		}
@@ -525,8 +532,9 @@ static void restore_from_ctx(struct gdb_ctx *ctx, const struct arch_esf *stack)
 	int idx, num_laddr_regs;
 
 	_xtensa_irq_bsa_t *bsa = (void *)*(const int **)stack;
+	_xtensa_user_windows_t *uwin = xtensa_user_windows_get(bsa);
 
-	if ((uint32_t *)bsa - (const uint32_t *)stack > 12) {
+	if ((uwin != NULL) || ((uint32_t *)bsa - (const uint32_t *)stack > 12)) {
 		num_laddr_regs = 16;
 	} else if ((uint32_t *)bsa - (const uint32_t *)stack > 8) {
 		num_laddr_regs = 12;
@@ -552,6 +560,8 @@ static void restore_from_ctx(struct gdb_ctx *ctx, const struct arch_esf *stack)
 		if (reg->regno == SOC_GDB_REGNO_A1) {
 			/* Shouldn't be changing stack pointer */
 			continue;
+		} else if ((uwin != NULL) && (idx >= 4)) {
+			uwin->ar[idx - 4] = reg->val;
 		} else {
 			((uint32_t *)bsa)[reg->stack_offset / 4] = reg->val;
 		}
