@@ -190,8 +190,18 @@ _id_ok:
 	s32i a6, a3, ___xtensa_irq_bsa_t_a2_OFFSET
 
 _syscall_returned:
-	/* Disable interrupts as we are restoring context. */
+	/* Disable interrupts as we are restoring context, and set
+	 * PS.EXCM before restoring the zero-overhead loop registers of
+	 * the user code: it disables the loop-back, which would
+	 * otherwise be taken at a LEND chosen by the user code in the
+	 * kernel code up to the RFI.
+	 */
 	rsil a0, 0xf
+	rsr.ps a0
+	movi a3, PS_EXCM_MASK
+	or a0, a0, a3
+	wsr.ps a0
+	rsync
 
 	/* Pop the pointer to the BSA. */
 	addi a1, a1, 4
@@ -330,24 +340,19 @@ xtensa_user_windows_save:
  * A1 points to the BSA, with the struct xtensa_user_windows right
  * above it.  Everything but A0-A3 and the register windows has been
  * restored, and ZSR_EPS/ZSR_EPC hold the PS/PC to return to.
- * Interrupts must be disabled.
+ * Interrupts must be disabled and PS.EXCM set: window exceptions are
+ * then off while WINDOWSTART describes the frames of the user code,
+ * and ZSR_A0SAVE can keep the BSA pointer across the WINDOWBASE
+ * change.
  *
  * WINDOWBASE, WINDOWSTART and the whole register file are restored
  * as they were on entry, so no value left by the kernel remains in
- * any address register.  PS.EXCM is set first: window exceptions are then off
- * while WINDOWSTART describes the frames of the user code, and
- * ZSR_A0SAVE can keep the BSA pointer across the WINDOWBASE change.
+ * any address register.
  */
 .global xtensa_user_return
 .type xtensa_user_return, @function
 .align 4
 xtensa_user_return:
-	rsr.ps a0
-	movi a2, PS_EXCM_MASK
-	or a0, a0, a2
-	wsr.ps a0
-	rsync
-
 	wsr a1, ZSR_A0SAVE
 	movi a2, ___xtensa_irq_bsa_t_SIZEOF
 	add a2, a2, a1
