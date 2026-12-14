@@ -897,6 +897,9 @@ int arch_mem_map(void *virt, uintptr_t phys, size_t size, uint32_t flags)
  * @note If all L2 PTEs in the L2 table are illegal, the L2 table will be
  *       unmapped from L1 and is returned to the pool.
  *
+ * @note This does not invalidate TLB entries. The caller must invalidate
+ *       the auto-refill TLBs after updating the page tables.
+ *
  * @retval true Unmapping is successful, or the address was not mapped.
  * @retval false Unmapping failed. Usually means there are no free L2 tables to be
  *               allocated for copy-on-write of a shared L2 table.
@@ -906,16 +909,13 @@ static bool l2_page_table_unmap(uint32_t *l1_table, void *vaddr)
 	uint32_t l1_pos = XTENSA_MMU_L1_POS((uint32_t)vaddr);
 	uint32_t l2_pos = XTENSA_MMU_L2_POS((uint32_t)vaddr);
 	uint32_t *l2_table;
-	bool exec = false;
 
 	if (IS_ENABLED(PAGE_TABLE_IS_CACHED)) {
 		sys_cache_data_invd_range((void *)&l1_table[l1_pos], sizeof(l1_table[0]));
 	}
 
 	if (is_pte_illegal(l1_table[l1_pos])) {
-		/* We shouldn't be unmapping an illegal entry.
-		 * Return true so that we can invalidate ITLB too.
-		 */
+		/* Nothing mapped here. */
 		return true;
 	}
 
@@ -931,8 +931,6 @@ static bool l2_page_table_unmap(uint32_t *l1_table, void *vaddr)
 		sys_cache_data_invd_range((void *)&l2_table[l2_pos], sizeof(l2_table[0]));
 	}
 
-	exec = (l2_table[l2_pos] & XTENSA_MMU_PERM_X) == XTENSA_MMU_PERM_X;
-
 	/* Restore the PTE to previous ring and attributes. */
 	l2_table[l2_pos] = restore_pte(l2_table[l2_pos]);
 
@@ -945,7 +943,7 @@ static bool l2_page_table_unmap(uint32_t *l1_table, void *vaddr)
 			/* If any PTE is mapped (== not illegal), we need to
 			 * keep this L2 table.
 			 */
-			goto end;
+			return true;
 		}
 	}
 
@@ -962,13 +960,6 @@ static bool l2_page_table_unmap(uint32_t *l1_table, void *vaddr)
 		l2_page_tables_counter_dec(l2_table);
 
 		calc_l2_page_tables_usage();
-	}
-
-end:
-	/* Need to invalidate TLB associated with the unmapped address. */
-	xtensa_dtlb_vaddr_invalidate(vaddr);
-	if (exec) {
-		xtensa_itlb_vaddr_invalidate(vaddr);
 	}
 
 	return true;
@@ -1060,6 +1051,14 @@ int arch_mem_unmap(void *addr, size_t size)
 	if (IS_ENABLED(PAGE_TABLE_IS_CACHED)) {
 		sys_cache_data_flush_and_invd_all();
 	}
+
+	/* Entries tagged with the ASID of a memory domain not loaded on this
+	 * CPU cannot be found by probing, and an L2 table may have been
+	 * duplicated, leaving a stale entry for the page table page itself.
+	 * So invalidate all auto-refill entries, after the page tables have
+	 * been written back if cached.
+	 */
+	xtensa_tlb_autorefill_invalidate();
 
 	k_spin_unlock(&xtensa_mmu_lock, key);
 
@@ -1607,6 +1606,9 @@ int arch_mem_domain_deinit(struct k_mem_domain *domain)
  * @note This does not lock the necessary spin locks to prevent simultaneous updates
  *       to the page tables. Use @ref update_region instead if locking is desired.
  *
+ * @note This does not invalidate TLB entries. The caller must invalidate
+ *       the auto-refill TLBs after updating the page tables.
+ *
  * @param[in] l1_table Pointer to the L1 table.
  * @param[in] start Starting virtual address of the memory region to be updated.
  * @param[in] size Size of the memory region to be updated.
@@ -1624,7 +1626,6 @@ static void region_map_update(uint32_t *l1_table, uintptr_t start,
 		uint32_t page = start + offset;
 		uint32_t l1_pos = XTENSA_MMU_L1_POS(page);
 		uint32_t l2_pos = XTENSA_MMU_L2_POS(page);
-		bool old_exec;
 
 		if (IS_ENABLED(PAGE_TABLE_IS_CACHED)) {
 			/* Make sure we grab a fresh copy of L1 page table */
@@ -1660,12 +1661,6 @@ static void region_map_update(uint32_t *l1_table, uintptr_t start,
 		pte = l2_table[l2_pos];
 		pte = PTE_PPN_SET(pte, start + offset);
 
-		/* Need to keep track of the old PTE's exec bit.
-		 * So that if we are removing the exec bit, we need to invalidate
-		 * the iTLB to prevent those pages being executable.
-		 */
-		old_exec = (pte & XTENSA_MMU_PERM_X) == XTENSA_MMU_PERM_X;
-
 		if ((option & OPTION_RESTORE_ATTRS) == OPTION_RESTORE_ATTRS) {
 			new_attrs = PTE_BCKUP_ATTR_GET(pte);
 			new_ring = PTE_BCKUP_RING_GET(pte);
@@ -1681,12 +1676,6 @@ static void region_map_update(uint32_t *l1_table, uintptr_t start,
 
 		if (IS_ENABLED(PAGE_TABLE_IS_CACHED)) {
 			sys_cache_data_flush_range((void *)&l2_table[l2_pos], sizeof(l2_table[0]));
-		}
-
-		xtensa_dtlb_vaddr_invalidate((void *)page);
-
-		if (old_exec || ((new_attrs & XTENSA_MMU_PERM_X) == XTENSA_MMU_PERM_X)) {
-			xtensa_itlb_vaddr_invalidate((void *)page);
 		}
 	}
 }
@@ -1723,6 +1712,15 @@ static void update_region(uint32_t *ptables, uintptr_t start, size_t size,
 	if (IS_ENABLED(PAGE_TABLE_IS_CACHED)) {
 		sys_cache_data_flush_and_invd_all();
 	}
+
+	/* Entries tagged with the ASID of a memory domain not loaded on this
+	 * CPU cannot be found by probing, and an L2 table may have been
+	 * duplicated, leaving a stale entry for the page table page itself.
+	 * So invalidate all auto-refill entries, after the page tables have
+	 * been written back if cached.
+	 */
+	xtensa_tlb_autorefill_invalidate();
+
 	k_spin_unlock(&xtensa_mmu_lock, key);
 }
 
