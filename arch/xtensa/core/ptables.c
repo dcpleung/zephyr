@@ -775,6 +775,9 @@ __weak void arch_reserved_pages_update(void)
  *
  * A new L2 table will be allocated if necessary.
  *
+ * @note This does not invalidate TLB entries. The caller must invalidate
+ *       the auto-refill TLBs after updating the page tables.
+ *
  * @param[in] l1_table Pointer to the level 1 page table.
  * @param[in] vaddr Virtual address to be mapped.
  * @param[in] phys Physical address to map to.
@@ -831,8 +834,6 @@ static bool l2_page_table_map(uint32_t *l1_table, void *vaddr, uintptr_t phys,
 	if (IS_ENABLED(PAGE_TABLE_IS_CACHED)) {
 		sys_cache_data_flush_range((void *)&l2_table[l2_pos], sizeof(l2_table[0]));
 	}
-
-	xtensa_tlb_autorefill_invalidate();
 
 	return true;
 }
@@ -954,6 +955,11 @@ int arch_mem_map(void *virt, uintptr_t phys, size_t size, uint32_t flags)
 	if (IS_ENABLED(PAGE_TABLE_IS_CACHED)) {
 		sys_cache_data_flush_and_invd_all();
 	}
+
+	/* Invalidate once for all pages and page tables updated above, after
+	 * the page tables have been written back if cached.
+	 */
+	xtensa_tlb_autorefill_invalidate();
 
 	k_spin_unlock(&xtensa_mmu_lock, key);
 
