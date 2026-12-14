@@ -369,6 +369,80 @@ enum dup_action {
 
 static inline int l1_table_to_track_pos(uint32_t *l1_table);
 static bool dup_l2_table_if_needed(uint32_t *l1_table, uint32_t l1_pos, enum dup_action action);
+
+/**
+ * @brief Recompute the register values of one memory domain if needed.
+ *
+ * After initialization, only the pinned entry for the page table page
+ * covering VECBASE can change, as it is the L1 entry for VECBASE.
+ *
+ * @param[in] domain Memory domain.
+ * @param[in] cur Memory domain of the current thread, may be NULL.
+ * @param[in] vecbase Value of the VECBASE register.
+ *
+ * @retval true @a domain is @a cur and its register values have changed.
+ * @retval false Otherwise.
+ */
+static bool domain_regs_update(struct arch_mem_domain *domain, struct arch_mem_domain *cur,
+			       uint32_t vecbase)
+{
+	if (domain->ptables == NULL) {
+		/* Not initialized yet. */
+		return false;
+	}
+
+	if (domain->ptables[XTENSA_MMU_L1_POS(vecbase)] == domain->reg_vecpin_at) {
+		return false;
+	}
+
+	xtensa_mmu_compute_domain_regs(domain);
+
+	return domain == cur;
+}
+
+/**
+ * @brief Refresh the register values of all memory domains.
+ *
+ * The pinned DTLB entry for the page table page covering VECBASE is taken
+ * from the L1 entry for VECBASE, which changes whenever the L2 table it
+ * points to is duplicated, allocated or released. Recompute the register
+ * values of every memory domain, and reload them on this CPU if those of
+ * the current thread's memory domain have changed. Other CPUs reload them
+ * when handling the TLB IPI.
+ *
+ * Must be called with xtensa_mmu_lock held.
+ */
+static void domain_regs_refresh(void)
+{
+	struct arch_mem_domain *cur = NULL;
+	struct arch_mem_domain *domain;
+	struct k_thread *thread = _current;
+	uint32_t vecbase = XTENSA_RSR("VECBASE");
+	bool reload;
+	sys_snode_t *node;
+
+	if ((thread != NULL) && (thread->mem_domain_info.mem_domain != NULL)) {
+		cur = &thread->mem_domain_info.mem_domain->arch;
+	}
+
+	reload = domain_regs_update(&k_mem_domain_default.arch, cur, vecbase);
+
+	SYS_SLIST_FOR_EACH_NODE(&xtensa_domain_list, node) {
+		domain = CONTAINER_OF(node, struct arch_mem_domain, node);
+
+		if (domain_regs_update(domain, cur, vecbase)) {
+			reload = true;
+		}
+	}
+
+	if (reload) {
+		xtensa_mmu_set_paging(cur);
+	}
+}
+#else
+static inline void domain_regs_refresh(void)
+{
+}
 #endif /* CONFIG_USERSPACE */
 
 #ifdef CONFIG_XTENSA_MMU_USE_DEFAULT_MAPPINGS
@@ -803,12 +877,6 @@ static inline bool __arch_mem_map(void *vaddr, uintptr_t paddr, uint32_t attrs, 
 
 				break;
 			}
-
-			/* We may have made a copy of L2 table containing VECBASE.
-			 * So we need to re-calculate the static TLBs so the correct ones
-			 * will be placed in the TLB cache when swapping page tables.
-			 */
-			xtensa_mmu_compute_domain_regs(domain);
 		}
 	}
 #endif /* CONFIG_USERSPACE */
@@ -874,6 +942,8 @@ int arch_mem_map(void *virt, uintptr_t phys, size_t size, uint32_t flags)
 		va += KB(4);
 		pa += KB(4);
 	}
+
+	domain_regs_refresh();
 
 #if CONFIG_MP_MAX_NUM_CPUS > 1
 	xtensa_mmu_tlb_ipi();
@@ -1043,6 +1113,8 @@ int arch_mem_unmap(void *addr, size_t size)
 		rem_size -= (rem_size >= KB(4)) ? KB(4) : rem_size;
 		va += KB(4);
 	}
+
+	domain_regs_refresh();
 
 #if CONFIG_MP_MAX_NUM_CPUS > 1
 	xtensa_mmu_tlb_ipi();
@@ -1706,6 +1778,8 @@ static void update_region(uint32_t *ptables, uintptr_t start, size_t size,
 
 	region_map_update(ptables, start, size, ring, attrs, option);
 
+	domain_regs_refresh();
+
 #if CONFIG_MP_MAX_NUM_CPUS > 1
 	if ((option & OPTION_NO_TLB_IPI) != OPTION_NO_TLB_IPI) {
 		xtensa_mmu_tlb_ipi();
@@ -1789,12 +1863,6 @@ int arch_mem_domain_partition_add(struct k_mem_domain *domain,
 
 	update_region(domain->arch.ptables, partition->start, partition->size, ring,
 		      partition->attr, 0);
-
-	/* We may have made a copy of L2 table containing VECBASE.
-	 * So we need to re-calculate the static TLBs so the correct ones
-	 * will be placed in the TLB cache when swapping page tables.
-	 */
-	xtensa_mmu_compute_domain_regs(&domain->arch);
 
 	return 0;
 }
