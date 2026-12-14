@@ -1722,39 +1722,59 @@ int arch_mem_domain_deinit(struct k_mem_domain *domain)
 static void region_map_update(uint32_t *l1_table, uintptr_t start,
 			      size_t size, uint32_t ring, uint32_t attrs, uint32_t option)
 {
+	uint32_t *l2_table = NULL;
+	uint32_t cur_l1_pos = 0U;
+	bool first = true;
+
 	for (size_t offset = 0; offset < size; offset += CONFIG_MMU_PAGE_SIZE) {
-		uint32_t *l2_table, pte;
+		uint32_t pte;
 		uint32_t new_ring, new_attrs;
 		uint32_t page = start + offset;
 		uint32_t l1_pos = XTENSA_MMU_L1_POS(page);
 		uint32_t l2_pos = XTENSA_MMU_L2_POS(page);
 
-		if (IS_ENABLED(PAGE_TABLE_IS_CACHED)) {
-			/* Make sure we grab a fresh copy of L1 page table */
-			sys_cache_data_invd_range((void *)&l1_table[l1_pos], sizeof(l1_table[0]));
-		}
+		/* Look up, and duplicate if needed, the L2 table only once for
+		 * all pages it maps.
+		 */
+		if (first || (l1_pos != cur_l1_pos)) {
+			first = false;
+			l2_table = NULL;
+			cur_l1_pos = l1_pos;
 
-		if (is_pte_illegal(l1_table[l1_pos])) {
-			/* No L2 table, so nothing is mapped here. This happens when
-			 * the memory has been unmapped (and the emptied L2 table
-			 * released) before a partition covering it is removed.
-			 */
-			continue;
-		}
+			if (IS_ENABLED(PAGE_TABLE_IS_CACHED)) {
+				/* Make sure we grab a fresh copy of L1 page table */
+				sys_cache_data_invd_range((void *)&l1_table[l1_pos],
+							  sizeof(l1_table[0]));
+			}
+
+			if (is_pte_illegal(l1_table[l1_pos])) {
+				/* No L2 table, so nothing is mapped here. This happens
+				 * when the memory has been unmapped (and the emptied L2
+				 * table released) before a partition covering it is
+				 * removed.
+				 */
+				continue;
+			}
 
 #ifdef CONFIG_USERSPACE
-		if (!dup_l2_table_if_needed(l1_table, l1_pos, RESTORE)) {
-			/* There is no way to report the failure back to the caller,
-			 * and the memory domain would be left in an inconsistent
-			 * state with only part of the region updated. So forcibly
-			 * halt the system.
-			 */
-			LOG_ERR("Cannot update mapping of 0x%08x", page);
-			arch_system_halt(K_ERR_KERNEL_PANIC);
-		}
+			if (!dup_l2_table_if_needed(l1_table, l1_pos, RESTORE)) {
+				/* There is no way to report the failure back to the
+				 * caller, and the memory domain would be left in an
+				 * inconsistent state with only part of the region
+				 * updated. So forcibly halt the system.
+				 */
+				LOG_ERR("Cannot update mapping of 0x%08x", page);
+				arch_system_halt(K_ERR_KERNEL_PANIC);
+			}
 #endif
 
-		l2_table = (uint32_t *)PTE_PPN_GET(l1_table[l1_pos]);
+			l2_table = (uint32_t *)PTE_PPN_GET(l1_table[l1_pos]);
+		}
+
+		if (l2_table == NULL) {
+			/* No L2 table for this L1 entry. */
+			continue;
+		}
 
 		if (IS_ENABLED(PAGE_TABLE_IS_CACHED)) {
 			sys_cache_data_invd_range((void *)&l2_table[l2_pos], sizeof(l2_table[0]));
