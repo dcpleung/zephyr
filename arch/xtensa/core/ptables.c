@@ -1005,11 +1005,19 @@ static bool l2_page_table_unmap(uint32_t *l1_table, void *vaddr)
 		sys_cache_data_flush_range((void *)&l2_table[l2_pos], sizeof(l2_table[0]));
 	}
 
-	for (l2_pos = 0; l2_pos < L2_PAGE_TABLE_NUM_ENTRIES; l2_pos++) {
-		if (!is_pte_illegal(l2_table[l2_pos])) {
-			/* If any PTE is mapped (== not illegal), we need to
-			 * keep this L2 table.
-			 */
+	/* If any PTE is mapped (== not illegal), we need to keep this L2
+	 * table. Start with the PTEs following the one just unmapped, which
+	 * are the most likely to still be mapped when a range is unmapped
+	 * page by page.
+	 */
+	for (uint32_t pos = l2_pos + 1U; pos < L2_PAGE_TABLE_NUM_ENTRIES; pos++) {
+		if (!is_pte_illegal(l2_table[pos])) {
+			return true;
+		}
+	}
+
+	for (uint32_t pos = 0; pos < l2_pos; pos++) {
+		if (!is_pte_illegal(l2_table[pos])) {
 			return true;
 		}
 	}
