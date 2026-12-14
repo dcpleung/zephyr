@@ -4,6 +4,8 @@
  */
 
 #include <zephyr/kernel.h>
+#include <zephyr/kernel/mm.h>
+#include <zephyr/arch/xtensa/xtensa_mmu.h>
 #include <zephyr/ztest.h>
 #include <zephyr/ztest_error_hook.h>
 #include <zephyr/app_memory/app_memdomain.h>
@@ -48,6 +50,29 @@ static void access_across_revoke(void *p1, void *p2, void *p3)
 	child_step = 3U;
 }
 
+/* Read the page passed in p1, which must fault */
+static void access_faulting(void *p1, void *p2, void *p3)
+{
+	ARG_UNUSED(p2);
+	ARG_UNUSED(p3);
+
+	ztest_set_fault_valid(true);
+	child_step = 2U;
+
+	(void)*(volatile uint32_t *)p1;
+
+	child_step = 3U;
+}
+
+static uint32_t l2_tables_in_use(void)
+{
+	struct xtensa_mmu_page_table_stats stats;
+
+	xtensa_mmu_page_table_stats_get(&stats);
+
+	return stats.cur_num_l2_alloced;
+}
+
 /* Create a user thread in a memory domain, not started yet */
 static void create_child(k_thread_entry_t entry, void *p1, struct k_mem_domain *domain)
 {
@@ -88,6 +113,123 @@ ZTEST(xtensa_mmu, test_partition_remove_after_access)
 	zassert_equal(child_step, 2U, "removed partition still accessible");
 
 	zassert_ok(k_mem_domain_add_partition(&test_domain, &user_part));
+}
+
+/* Map and unmap memory, return false if no new L2 table was needed */
+static bool map_unmap_releases_l2_tables(void)
+{
+	const size_t size = 256U * CONFIG_MMU_PAGE_SIZE;
+	uint32_t before = l2_tables_in_use();
+	uint8_t *virt;
+	bool ok;
+
+	virt = k_mem_map(size, K_MEM_PERM_RW);
+	zassert_not_null(virt, "cannot map memory");
+
+	if (l2_tables_in_use() == before) {
+		/* The virtual address space used already has L2 tables,
+		 * e.g. for mappings created at boot.
+		 */
+		k_mem_unmap(virt, size);
+		return false;
+	}
+
+	/* Write and read back on one CPU, as data caches may not be coherent */
+	k_sched_lock();
+	virt[0] = 0xa5U;
+	virt[size - 1U] = 0x5aU;
+	ok = (virt[0] == 0xa5U) && (virt[size - 1U] == 0x5aU);
+	k_sched_unlock();
+	zassert_true(ok, "mapped memory not accessible");
+
+	k_mem_unmap(virt, size);
+
+	zassert_equal(l2_tables_in_use(), before, "L2 tables not released after unmap");
+
+	/* The released address space and tables must be usable again. */
+	virt = k_mem_map(size, K_MEM_PERM_RW);
+	zassert_not_null(virt, "cannot map memory again");
+	virt[0] = 0xa5U;
+	k_mem_unmap(virt, size);
+
+	zassert_equal(l2_tables_in_use(), before, "L2 tables not released after unmap");
+
+	return true;
+}
+
+/**
+ * @brief Unmapping returns emptied L2 tables to the pool.
+ */
+ZTEST(xtensa_mmu, test_unmap_releases_l2_tables)
+{
+	if (!map_unmap_releases_l2_tables()) {
+		ztest_test_skip();
+	}
+}
+
+/**
+ * @brief Unmapping returns emptied L2 tables to the pool for all domains.
+ *
+ * Memory mapped in the kernel is mapped in every memory domain too, each
+ * with its own L2 tables.
+ */
+ZTEST(xtensa_mmu, test_unmap_releases_l2_tables_with_domain)
+{
+	static struct k_mem_domain extra_domain;
+	uint32_t before = l2_tables_in_use();
+	bool exercised;
+
+	zassert_ok(k_mem_domain_init(&extra_domain, 0, NULL));
+
+	exercised = map_unmap_releases_l2_tables();
+
+	zassert_ok(k_mem_domain_deinit(&extra_domain));
+	zassert_equal(l2_tables_in_use(), before, "L2 tables not released after deinit");
+
+	if (!exercised) {
+		ztest_test_skip();
+	}
+}
+
+/**
+ * @brief A new memory domain does not inherit partitions of the default domain.
+ *
+ * Adding a partition to the default memory domain makes it user accessible
+ * in the kernel page tables, which the default memory domain uses. A memory
+ * domain created afterwards must not give its user threads access to that
+ * partition. The partition is placed in memory mapped at run time, so its
+ * L2 table differs from those holding the stacks of the test threads, whose
+ * setup could otherwise hide the access.
+ */
+ZTEST(xtensa_mmu, test_domain_init_does_not_inherit_partition)
+{
+	static struct k_mem_domain domain;
+	struct k_mem_partition *parts[] = {
+		&test_part,
+		&ztest_mem_partition,
+	};
+	struct k_mem_partition default_part;
+	uint8_t *virt;
+
+	virt = k_mem_map(CONFIG_MMU_PAGE_SIZE, K_MEM_PERM_RW);
+	zassert_not_null(virt, "cannot map memory");
+
+	default_part.start = (uintptr_t)virt;
+	default_part.size = CONFIG_MMU_PAGE_SIZE;
+	default_part.attr = K_MEM_PARTITION_P_RW_U_RW;
+	zassert_ok(k_mem_domain_add_partition(&k_mem_domain_default, &default_part));
+
+	zassert_ok(k_mem_domain_init(&domain, ARRAY_SIZE(parts), parts));
+
+	create_child(access_faulting, virt, &domain);
+	k_thread_start(&child_thread);
+	zassert_ok(k_thread_join(&child_thread, K_FOREVER));
+
+	zassert_equal(child_step, 2U, "partition of the default domain is accessible");
+
+	zassert_ok(k_mem_domain_deinit(&domain));
+	zassert_ok(k_mem_domain_remove_partition(&k_mem_domain_default, &default_part));
+	k_mem_unmap(virt, CONFIG_MMU_PAGE_SIZE);
 }
 
 static void *xtensa_mmu_setup(void)
