@@ -1,0 +1,14 @@
+tests:
+  arch.xtensa.mmu:
+    arch_allow: xtensa
+    filter: CONFIG_XTENSA_MMU
+    ignore_faults: true
+    platform_allow:
+      - intel_adsp/ace30/ptl
+      - qemu_xtensa/dc233c/mmu
+    integration_platforms:
+      - qemu_xtensa/dc233c/mmu
+    tags:
+      - kernel
+      - mmu
+      - userspace
