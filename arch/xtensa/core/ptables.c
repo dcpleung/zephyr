@@ -101,10 +101,6 @@
 /** Get the backup permissions from a PTE */
 #define PTE_BCKUP_PERM_GET(pte) (((pte) & PTE_BCKUP_PERM_MASK) >> PTE_BCKUP_PERM_SHIFT)
 
-/** Get the ASID from the RASID register corresponding to the ring in a PTE */
-#define PTE_ASID_GET(pte, rasid)                                                                   \
-	(((rasid) >> ((((pte) & PTE_RING_MASK) >> PTE_RING_SHIFT) * 8)) & 0xFF)
-
 /** Attribute indicating PTE is illegal. */
 #define PTE_ATTR_ILLEGAL (BIT(3) | BIT(2))
 
@@ -1976,42 +1972,26 @@ int arch_mem_domain_thread_remove(struct k_thread *thread)
 /**
  * @brief Check if a page can be legally accessed.
  *
- * @param[in] ptables Pointer to the level 1 page table.
- * @param[in] page Virtual address of the page to be checked.
+ * @param[in] pte Level 2 page table entry of the page to be checked.
  * @param[in] ring Ring value for the access.
  * @param[in] write True if the access needs to write to this page, false if read only.
  *
  * @retval true Access is legal.
  * @retval false Access is not legal and will probably generate page fault.
  */
-static bool page_validate(uint32_t *ptables, uint32_t page, uint8_t ring, bool write)
+static inline bool page_validate(uint32_t pte, uint8_t ring, bool write)
 {
-	uint8_t asid_ring;
-	uint32_t rasid, pte, *l2_table;
-	uint32_t l1_pos = XTENSA_MMU_L1_POS(page);
-	uint32_t l2_pos = XTENSA_MMU_L2_POS(page);
-
-	if (is_pte_illegal(ptables[l1_pos])) {
-		return false;
-	}
-
-	l2_table = (uint32_t *)PTE_PPN_GET(ptables[l1_pos]);
-	pte = l2_table[l2_pos];
-
 	if (is_pte_illegal(pte)) {
 		return false;
 	}
 
-	asid_ring = 0;
-	rasid = xtensa_rasid_get();
-	for (uint32_t i = 0; i < 4; i++) {
-		if (PTE_ASID_GET(pte, rasid) == XTENSA_MMU_RASID_ASID_GET(rasid, i)) {
-			asid_ring = i;
-			break;
-		}
-	}
-
-	if (ring > asid_ring) {
+	/* An access is allowed if its ring is not higher than the ring whose
+	 * RASID slot holds the ASID of the PTE. The ASID of the PTE is the one
+	 * in the RASID slot of the PTE's ring, and the four RASID slots hold
+	 * distinct ASIDs (see xtensa_mmu_compute_domain_regs()), so that ring
+	 * is the PTE's ring.
+	 */
+	if (ring > PTE_RING_GET(pte)) {
 		return false;
 	}
 
@@ -2040,6 +2020,8 @@ static int mem_buffer_validate(const void *addr, size_t size, int write, uint8_t
 	size_t aligned_size;
 	const struct k_thread *thread = _current;
 	uint32_t *ptables = thread_page_tables_get(thread);
+	uint32_t *l2_table = NULL;
+	uint32_t cur_l1_pos = 0U;
 
 	/* addr/size arbitrary, fix this up into an aligned region */
 	k_mem_region_align((uintptr_t *)&virt, &aligned_size,
@@ -2052,7 +2034,21 @@ static int mem_buffer_validate(const void *addr, size_t size, int write, uint8_t
 
 	for (size_t offset = 0; offset < aligned_size;
 	     offset += CONFIG_MMU_PAGE_SIZE) {
-		if (!page_validate(ptables, (uint32_t)(virt + offset), ring, write)) {
+		uint32_t page = (uint32_t)(virt + offset);
+		uint32_t l1_pos = XTENSA_MMU_L1_POS(page);
+
+		/* Look up the L2 table only once for all pages it maps. */
+		if ((l2_table == NULL) || (l1_pos != cur_l1_pos)) {
+			if (is_pte_illegal(ptables[l1_pos])) {
+				ret = -1;
+				break;
+			}
+
+			l2_table = (uint32_t *)PTE_PPN_GET(ptables[l1_pos]);
+			cur_l1_pos = l1_pos;
+		}
+
+		if (!page_validate(l2_table[XTENSA_MMU_L2_POS(page)], ring, write)) {
 			ret = -1;
 			break;
 		}
