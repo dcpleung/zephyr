@@ -1,0 +1,14 @@
+# SPDX-FileCopyrightText: Copyright The Zephyr Project Contributors
+# SPDX-License-Identifier: Apache-2.0
+
+mainmenu "Xtensa MMU test"
+
+source "Kconfig.zephyr"
+
+config TEST_XTENSA_MMU_PIN_THREADS
+	bool
+	default y
+	select SCHED_CPU_MASK if SMP
+	help
+	  Pin test threads reading memory written by another thread to the
+	  writer's CPU, as the data caches of the CPUs may not be coherent.

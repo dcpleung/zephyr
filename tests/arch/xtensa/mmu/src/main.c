@@ -232,6 +232,126 @@ ZTEST(xtensa_mmu, test_domain_init_does_not_inherit_partition)
 	k_mem_unmap(virt, CONFIG_MMU_PAGE_SIZE);
 }
 
+/* Read the word at p1 */
+static void read_word(void *p1, void *p2, void *p3)
+{
+	ARG_UNUSED(p2);
+	ARG_UNUSED(p3);
+
+	child_step = *(volatile uint32_t *)p1;
+}
+
+/* CPU on which map_kernel_memory() wrote the value */
+static int writer_cpu;
+
+/* Map one page of memory for the kernel and write a known value to it.
+ *
+ * The data caches of the CPUs may not be coherent, so the page is cleared by
+ * k_mem_map() and written on one CPU, on which check_read() reads it.
+ */
+static uint32_t *map_kernel_memory(void)
+{
+	uint32_t *virt;
+
+	k_sched_lock();
+	virt = k_mem_map(CONFIG_MMU_PAGE_SIZE, K_MEM_PERM_RW);
+	if (virt != NULL) {
+		*virt = 0xc0de0000U;
+	}
+	writer_cpu = arch_curr_cpu()->id;
+	k_sched_unlock();
+
+	zassert_not_null(virt, "cannot map memory");
+
+	return virt;
+}
+
+/* Read the first word of virt from a thread in a memory domain */
+static void check_read(uint32_t *virt, struct k_mem_domain *domain, uint32_t options)
+{
+	k_thread_create(&child_thread, child_stack, K_THREAD_STACK_SIZEOF(child_stack), read_word,
+			virt, NULL, NULL, -1, options, K_FOREVER);
+	child_created = true;
+	child_step = 0U;
+#ifdef CONFIG_SCHED_CPU_MASK
+	zassert_ok(k_thread_cpu_pin(&child_thread, writer_cpu));
+#endif
+	zassert_ok(k_mem_domain_add_thread(domain, &child_thread));
+	k_thread_start(&child_thread);
+	zassert_ok(k_thread_join(&child_thread, K_FOREVER));
+
+	zassert_equal(child_step, 0xc0de0000U, "read 0x%x", child_step);
+}
+
+/* Check that a user thread in a memory domain cannot read the word at virt */
+static void check_user_read_faults(uint32_t *virt, struct k_mem_domain *domain)
+{
+	create_child(access_faulting, virt, domain);
+	k_thread_start(&child_thread);
+	zassert_ok(k_thread_join(&child_thread, K_FOREVER));
+
+	zassert_equal(child_step, 2U, "kernel memory is accessible to user threads");
+}
+
+/**
+ * @brief Kernel memory mapped at run time is mapped in memory domains created later.
+ *
+ * The memory is accessible to supervisor threads of such a memory domain,
+ * and not to its user threads.
+ */
+ZTEST(xtensa_mmu, test_domain_init_keeps_kernel_mapping)
+{
+	static struct k_mem_domain domain;
+	struct k_mem_partition *parts[] = {
+		&test_part,
+		&ztest_mem_partition,
+	};
+	uint32_t *virt = map_kernel_memory();
+	void *other;
+
+	zassert_ok(k_mem_domain_init(&domain, ARRAY_SIZE(parts), parts));
+
+	/* Unmapping memory invalidates all auto-refill TLB entries, so the
+	 * read below cannot use an entry loaded from other page tables.
+	 */
+	other = k_mem_map(CONFIG_MMU_PAGE_SIZE, K_MEM_PERM_RW);
+	zassert_not_null(other, "cannot map memory");
+	k_mem_unmap(other, CONFIG_MMU_PAGE_SIZE);
+
+	check_read(virt, &domain, 0);
+	check_user_read_faults(virt, &domain);
+
+	zassert_ok(k_mem_domain_deinit(&domain));
+	k_mem_unmap(virt, CONFIG_MMU_PAGE_SIZE);
+}
+
+/**
+ * @brief A partition covering kernel memory mapped at run time keeps its mapping.
+ *
+ * User threads see the same memory as the kernel through the partition, and
+ * removing the partition keeps the kernel mapping of that memory while
+ * revoking the access of user threads.
+ */
+ZTEST(xtensa_mmu, test_partition_on_kernel_mapping)
+{
+	uint32_t *virt = map_kernel_memory();
+	struct k_mem_partition part = {
+		.start = (uintptr_t)virt,
+		.size = CONFIG_MMU_PAGE_SIZE,
+		/* Cached like the kernel mapping, see map_kernel_memory() */
+		.attr = XTENSA_MMU_PERM_W | XTENSA_MMU_MAP_USER | XTENSA_MMU_CACHED_WB,
+	};
+
+	zassert_ok(k_mem_domain_add_partition(&test_domain, &part));
+	check_read(virt, &test_domain, K_USER);
+
+	zassert_ok(k_mem_domain_remove_partition(&test_domain, &part));
+	check_read(virt, &test_domain, 0);
+	check_user_read_faults(virt, &test_domain);
+
+	k_mem_unmap(virt, CONFIG_MMU_PAGE_SIZE);
+}
+
 static void *xtensa_mmu_setup(void)
 {
 	struct k_mem_partition *parts[] = {
