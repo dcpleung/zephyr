@@ -494,7 +494,6 @@ static const struct xtensa_mmu_range mmu_zephyr_ranges[] = {
 };
 #endif /* CONFIG_XTENSA_MMU_USE_DEFAULT_MAPPINGS */
 
-static inline uint32_t restore_pte(uint32_t pte);
 static ALWAYS_INLINE void l2_page_tables_counter_inc(uint32_t *l2_table);
 static ALWAYS_INLINE void l2_page_tables_counter_dec(uint32_t *l2_table);
 
@@ -795,6 +794,7 @@ static bool l2_page_table_map(uint32_t *l1_table, void *vaddr, uintptr_t phys,
 	uint32_t l1_pos = XTENSA_MMU_L1_POS((uint32_t)vaddr);
 	uint32_t l2_pos = XTENSA_MMU_L2_POS((uint32_t)vaddr);
 	uint32_t *l2_table;
+	uint32_t ring;
 
 	if (IS_ENABLED(PAGE_TABLE_IS_CACHED)) {
 		sys_cache_data_invd_range((void *)&l1_table[l1_pos], sizeof(l1_table[0]));
@@ -824,7 +824,13 @@ static bool l2_page_table_map(uint32_t *l1_table, void *vaddr, uintptr_t phys,
 #endif
 
 	l2_table = (uint32_t *)PTE_PPN_GET(l1_table[l1_pos]);
-	l2_table[l2_pos] = PTE(phys, is_user ? RING_USER : RING_KERNEL, attrs);
+
+	/* Save the ring and attributes in the backup bits too, so the mapping
+	 * is kept when PTEs are restored from them, i.e. in memory domains
+	 * created afterwards and when removing a partition covering this page.
+	 */
+	ring = is_user ? RING_USER : RING_KERNEL;
+	l2_table[l2_pos] = PTE_WITH_BCKUP(phys, ring, attrs, ring, attrs);
 
 	if (IS_ENABLED(PAGE_TABLE_IS_CACHED)) {
 		sys_cache_data_flush_range((void *)&l2_table[l2_pos], sizeof(l2_table[0]));
@@ -997,12 +1003,7 @@ static bool l2_page_table_unmap(uint32_t *l1_table, void *vaddr)
 
 	l2_table = (uint32_t *)PTE_PPN_GET(l1_table[l1_pos]);
 
-	if (IS_ENABLED(PAGE_TABLE_IS_CACHED)) {
-		sys_cache_data_invd_range((void *)&l2_table[l2_pos], sizeof(l2_table[0]));
-	}
-
-	/* Restore the PTE to previous ring and attributes. */
-	l2_table[l2_pos] = restore_pte(l2_table[l2_pos]);
+	l2_table[l2_pos] = PTE_L2_ILLEGAL;
 
 	if (IS_ENABLED(PAGE_TABLE_IS_CACHED)) {
 		sys_cache_data_flush_range((void *)&l2_table[l2_pos], sizeof(l2_table[0]));
@@ -1202,31 +1203,6 @@ void xtensa_mmu_tlb_shootdown(void)
 }
 
 /**
- * @brief Restore PTE ring and attributes from those stashed in SW bits.
- *
- * @param[in] pte Page table entry to be restored.
- *
- * @note This does not check if the SW bits contain ring and attributes to be
- *       restored.
- *
- * @return PTE with restored ring and attributes. Illegal entry if original is
- *         illegal.
- */
-static inline uint32_t restore_pte(uint32_t pte)
-{
-	uint32_t restored_pte;
-
-	uint32_t bckup_attr = PTE_BCKUP_ATTR_GET(pte);
-	uint32_t bckup_ring = PTE_BCKUP_RING_GET(pte);
-
-	restored_pte = pte;
-	restored_pte = PTE_ATTR_SET(restored_pte, bckup_attr);
-	restored_pte = PTE_RING_SET(restored_pte, bckup_ring);
-
-	return restored_pte;
-}
-
-/**
  * @brief Test if the L2 table is inside the L2 page table array.
  *
  * @param[in] l2_table Pointer to L2 table.
@@ -1281,6 +1257,31 @@ static ALWAYS_INLINE void l2_page_tables_counter_dec(uint32_t *l2_table)
 }
 
 #ifdef CONFIG_USERSPACE
+
+/**
+ * @brief Restore PTE ring and attributes from those stashed in SW bits.
+ *
+ * @param[in] pte Page table entry to be restored.
+ *
+ * @note This does not check if the SW bits contain ring and attributes to be
+ *       restored.
+ *
+ * @return PTE with restored ring and attributes. Illegal entry if original is
+ *         illegal.
+ */
+static inline uint32_t restore_pte(uint32_t pte)
+{
+	uint32_t restored_pte;
+
+	uint32_t bckup_attr = PTE_BCKUP_ATTR_GET(pte);
+	uint32_t bckup_ring = PTE_BCKUP_RING_GET(pte);
+
+	restored_pte = pte;
+	restored_pte = PTE_ATTR_SET(restored_pte, bckup_attr);
+	restored_pte = PTE_RING_SET(restored_pte, bckup_ring);
+
+	return restored_pte;
+}
 
 /**
  * @brief Get the page table for the thread.
@@ -1447,11 +1448,13 @@ static uint32_t *dup_l1_table(void)
 
 			src_l2_table = (uint32_t *)PTE_PPN_GET(xtensa_kernel_ptables[l1_pos]);
 
-			/* Need to check if the L2 table has been modified between boot and
-			 * this function call. We do not want to inherit any changes in
-			 * between (e.g. arch_mem_map done to kernel page tables).
-			 * If no modifications have been done, we can re-use this L2 table.
-			 * Otherwise, we need to duplicate it.
+			/* Need to check if the L2 table has been modified in a way that
+			 * must not be inherited, i.e. permissions changed for the default
+			 * memory domain (partitions and user thread stacks), which leave
+			 * the current permissions different from the backup ones. Also
+			 * check that everything is identity mapped as set up at boot.
+			 * If so, we can re-use this L2 table. Otherwise, we need to
+			 * duplicate it, restoring the PTEs from the backup bits.
 			 */
 			for (uint32_t l2_pos = 0; l2_pos < L2_PAGE_TABLE_NUM_ENTRIES; l2_pos++) {
 				uint32_t vaddr;
@@ -1748,7 +1751,13 @@ static void region_map_update(uint32_t *l1_table, uintptr_t start,
 		}
 
 		pte = l2_table[l2_pos];
-		pte = PTE_PPN_SET(pte, start + offset);
+
+		/* Keep the translation of mapped pages, which need not be
+		 * identity mapped. Memory not mapped yet is identity mapped.
+		 */
+		if (is_pte_illegal(pte)) {
+			pte = PTE_PPN_SET(pte, page);
+		}
 
 		if ((option & OPTION_RESTORE_ATTRS) == OPTION_RESTORE_ATTRS) {
 			new_attrs = PTE_BCKUP_ATTR_GET(pte);
@@ -1818,9 +1827,9 @@ static void update_region(uint32_t *ptables, uintptr_t start, size_t size,
 /**
  * @brief Reset the attributes of the memory region.
  *
- * This restores the ring and PTE attributes to the backup bits.
- * Usually this restores the PTEs corresponding to the memory region to
- * the ring and attributes at boot time just before MMU is enabled.
+ * This restores the ring and PTE attributes to the backup bits, i.e.
+ * those set when the memory was mapped, at boot time just before MMU is
+ * enabled or later by arch_mem_map().
  *
  * @note This calls @ref update_region which locks the necessary spin locks to
  *       prevent simultaneous updates to the page tables.
@@ -1828,8 +1837,7 @@ static void update_region(uint32_t *ptables, uintptr_t start, size_t size,
  * @param[in] ptables Pointer to the L1 table.
  * @param[in] start Starting virtual address of the memory region to be updated.
  * @param[in] size Size of the memory region to be updated.
- * @param[in] option Option for the memory region.
- *                   OPTION_RESTORE_ATTRS will restore the attributes from the backup bits.
+ * @param[in] option Options for the update, e.g. OPTION_NO_TLB_IPI.
  */
 static inline void reset_region(uint32_t *ptables, uintptr_t start, size_t size, uint32_t option)
 {
