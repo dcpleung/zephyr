@@ -1557,6 +1557,10 @@ static bool dup_l2_table_if_needed(uint32_t *l1_table, uint32_t l1_pos, enum dup
 	 */
 	l1_table[l1_pos] = PTE((uint32_t)l2_table, RING_KERNEL, XTENSA_MMU_PAGE_TABLE_ATTR);
 
+	if (IS_ENABLED(PAGE_TABLE_IS_CACHED)) {
+		sys_cache_data_flush_range((void *)&l1_table[l1_pos], sizeof(l1_table[0]));
+	}
+
 	key = k_spin_lock(&xtensa_counter_lock);
 	l2_page_tables_counter_dec(src_l2_table);
 
@@ -1607,6 +1611,13 @@ end:
 	xtensa_mmu_compute_domain_regs(&domain->arch);
 	ret = 0;
 
+	/* L2 tables may have been reused, so drop any cached copy of their
+	 * previous content, which may be cached under other virtual addresses.
+	 */
+	if (IS_ENABLED(PAGE_TABLE_IS_CACHED)) {
+		sys_cache_data_flush_and_invd_all();
+	}
+
 err:
 	k_spin_unlock(&xtensa_mmu_lock, key);
 
@@ -1654,8 +1665,11 @@ int arch_mem_domain_deinit(struct k_mem_domain *domain)
 		l1_table[l1_pos] = PTE_L1_ILLEGAL;
 	}
 
+	/* Write back the page tables and drop any cached copy of the released
+	 * ones, which may be cached under other virtual addresses.
+	 */
 	if (IS_ENABLED(PAGE_TABLE_IS_CACHED)) {
-		sys_cache_data_flush_range((void *)l1_table, L1_PAGE_TABLE_SIZE);
+		sys_cache_data_flush_and_invd_all();
 	}
 
 	atomic_clear_bit(l1_page_tables_track, l1_table_to_track_pos(l1_table));
