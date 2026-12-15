@@ -789,9 +789,10 @@ static inline bool __arch_mem_map(void *vaddr, uintptr_t paddr, uint32_t attrs, 
 	if (ret) {
 		sys_snode_t *node;
 		struct arch_mem_domain *domain;
-		k_spinlock_key_t key;
 
-		key = k_spin_lock(&z_mem_domain_lock);
+		/* xtensa_domain_list is protected by xtensa_mmu_lock, which the
+		 * caller holds.
+		 */
 		SYS_SLIST_FOR_EACH_NODE(&xtensa_domain_list, node) {
 			domain = CONTAINER_OF(node, struct arch_mem_domain, node);
 
@@ -809,7 +810,6 @@ static inline bool __arch_mem_map(void *vaddr, uintptr_t paddr, uint32_t attrs, 
 			 */
 			xtensa_mmu_compute_domain_regs(domain);
 		}
-		k_spin_unlock(&z_mem_domain_lock, key);
 	}
 #endif /* CONFIG_USERSPACE */
 
@@ -990,9 +990,10 @@ static inline bool __arch_mem_unmap(void *vaddr)
 	if (ret) {
 		sys_snode_t *node;
 		struct arch_mem_domain *domain;
-		k_spinlock_key_t key;
 
-		key = k_spin_lock(&z_mem_domain_lock);
+		/* xtensa_domain_list is protected by xtensa_mmu_lock, which the
+		 * caller holds.
+		 */
 		SYS_SLIST_FOR_EACH_NODE(&xtensa_domain_list, node) {
 			domain = CONTAINER_OF(node, struct arch_mem_domain, node);
 
@@ -1004,7 +1005,6 @@ static inline bool __arch_mem_unmap(void *vaddr)
 				break;
 			}
 		}
-		k_spin_unlock(&z_mem_domain_lock, key);
 	}
 #endif /* CONFIG_USERSPACE */
 
@@ -1095,11 +1095,13 @@ void xtensa_mmu_tlb_shootdown(void)
 	}
 
 #ifdef CONFIG_USERSPACE
-	/* We have to lock against the domain lock to prevent the computed
-	 * registers from being changed while we are programming them onto
-	 * hardware.
+	/* We have to lock against the domain lock to prevent the thread from
+	 * moving to another memory domain, and against the MMU lock to prevent
+	 * the computed registers from being changed, while we are programming
+	 * them onto hardware.
 	 */
 	k_spinlock_key_t domain_key = k_spin_lock(&z_mem_domain_lock);
+	k_spinlock_key_t mmu_key = k_spin_lock(&xtensa_mmu_lock);
 
 	/* Note that we can use arch_curr_cpu() here as this must be
 	 * called under some type of inter-processor interrupt where this
@@ -1112,6 +1114,7 @@ void xtensa_mmu_tlb_shootdown(void)
 
 	xtensa_mmu_set_paging(domain);
 
+	k_spin_unlock(&xtensa_mmu_lock, mmu_key);
 	k_spin_unlock(&z_mem_domain_lock, domain_key);
 #endif /* CONFIG_USERSPACE */
 
