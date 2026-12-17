@@ -850,6 +850,13 @@ int arch_mem_domain_partition_add(struct k_mem_domain *domain,
 		goto out;
 	}
 
+	/*
+	 * Memory domains are configured by supervisor code only, so this
+	 * is a programming error.
+	 */
+	__ASSERT(xtensa_mpu_access_rights_is_valid(partition->attr), "Invalid access rights 0x%x",
+		 partition->attr);
+
 	ret = mpu_map_region_add(map, partition->start, end_addr,
 				 (uint8_t)partition->attr);
 

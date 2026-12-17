@@ -503,9 +503,9 @@ bool xtensa_mpu_entries_has_same_address(const struct xtensa_mpu_entry *entry1,
  *
  * @return True if access rights is valid, false otherwise.
  */
-static ALWAYS_INLINE bool xtensa_mpu_access_rights_is_valid(uint8_t access_rights)
+static ALWAYS_INLINE bool xtensa_mpu_access_rights_is_valid(uint32_t access_rights)
 {
-	return (access_rights != 1) && (access_rights <= 15);
+	return (access_rights != 1U) && (access_rights <= 15U);
 }
 
 /**
