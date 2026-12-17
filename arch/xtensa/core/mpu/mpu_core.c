@@ -5,7 +5,6 @@
  */
 
 #include <stdint.h>
-#include <stdlib.h>
 #include <string.h>
 
 #include <zephyr/kernel.h>
@@ -160,53 +159,74 @@ static inline uint8_t find_first_enabled_entry(const struct xtensa_mpu_entry *en
 }
 
 /**
- * Compare two MPU entries.
+ * Insert an entry into the MPU map.
  *
- * This is used by qsort to compare two MPU entries on their ordering
- * based on starting address.
+ * The entries in use, [first_enabled_idx, XTENSA_MPU_NUM_ENTRIES), are
+ * sorted by start address. The new entry is put in its place among them,
+ * and the entries with lower start addresses are moved down by one,
+ * using the free slot at index (first_enabled_idx - 1).
  *
- * @param a First MPU entry.
- * @param b Second MPU entry.
+ * @param[in,out] entries Array of MPU entries with XTENSA_MPU_NUM_ENTRIES elements.
+ * @param[in] first_enabled_idx Index of the first enabled entry. Must be greater than 0.
+ * @param[in] new_entry Entry to insert. Its start address must not be used by
+ *                      any entry in the map.
  *
- * @retval -1 First address is less than second address.
- * @retval  0 First address is equal to second address.
- * @retval  1 First address is great than second address.
+ * @return Index of the inserted entry.
  */
-static int compare_entries(const void *a, const void *b)
+static uint8_t entry_insert(struct xtensa_mpu_entry *entries, uint8_t first_enabled_idx,
+			    const struct xtensa_mpu_entry *new_entry)
 {
-	struct xtensa_mpu_entry *e_a = (struct xtensa_mpu_entry *)a;
-	struct xtensa_mpu_entry *e_b = (struct xtensa_mpu_entry *)b;
+	uintptr_t addr = xtensa_mpu_entry_start_address_get(new_entry);
+	uint8_t idx = first_enabled_idx - 1U;
 
-	uintptr_t addr_a = xtensa_mpu_entry_start_address_get(e_a);
-	uintptr_t addr_b = xtensa_mpu_entry_start_address_get(e_b);
+	while (((idx + 1U) < XTENSA_MPU_NUM_ENTRIES) &&
+	       (xtensa_mpu_entry_start_address_get(&entries[idx + 1U]) < addr)) {
+		entries[idx] = entries[idx + 1U];
 
-	if (addr_a < addr_b) {
-		return -1;
-	} else if (addr_a == addr_b) {
-		return 0;
-	} else {
-		return 1;
+		/* Segment value must correspond to the index. */
+		entries[idx].at.p.segment = idx;
+
+		idx++;
 	}
+
+	entries[idx] = *new_entry;
+	entries[idx].at.p.segment = idx;
+
+	return idx;
 }
 
 /**
- * Sort the MPU entries base on starting address.
+ * Remove an entry from the MPU map.
  *
- * This sorts the MPU entries in ascending order of starting address.
- * After sorting, it rewrites the segment numbers of all entries.
+ * The entries below the removed one are moved up by one, and the slot at
+ * first_enabled_idx becomes free.
  *
  * @param[in,out] entries Array of MPU entries with XTENSA_MPU_NUM_ENTRIES elements.
  * @param[in] first_enabled_idx Index of the first enabled entry.
+ * @param[in] idx Index of the entry to remove.
  */
-static void sort_entries(struct xtensa_mpu_entry *entries, uint8_t first_enabled_idx)
+static void entry_remove(struct xtensa_mpu_entry *entries, uint8_t first_enabled_idx, uint8_t idx)
 {
-	qsort(&entries[first_enabled_idx], (XTENSA_MPU_NUM_ENTRIES - first_enabled_idx),
-	      sizeof(entries[0]), compare_entries);
+	struct xtensa_mpu_entry *free_entry = &entries[first_enabled_idx];
 
-	for (uint32_t idx = 0; idx < XTENSA_MPU_NUM_ENTRIES; idx++) {
+	for (uint8_t i = idx; i > first_enabled_idx; i--) {
+		entries[i] = entries[i - 1U];
+
 		/* Segment value must correspond to the index. */
-		entries[idx].at.p.segment = idx;
+		entries[i].at.p.segment = i;
 	}
+
+	/* Zero out everything, especially the MBZ fields. */
+	free_entry->as.raw = 0;
+	free_entry->at.raw = 0;
+
+	free_entry->at.p.segment = first_enabled_idx;
+
+	/* Use default access rights for disabled entries. */
+	free_entry->at.p.access_rights = XTENSA_MPU_DEFAULT_ACCESS_RIGHTS;
+
+	/* Use default memory type for disabled entries. */
+	free_entry->at.p.memory_type = XTENSA_MPU_DEFAULT_MEMORY_TYPE;
 }
 
 /**
@@ -232,7 +252,7 @@ static bool consolidate_entries(struct xtensa_mpu_entry *entries, uint8_t *first
 	while (idx_1 < XTENSA_MPU_NUM_ENTRIES) {
 		struct xtensa_mpu_entry *entry_0 = &entries[idx_0];
 		struct xtensa_mpu_entry *entry_1 = &entries[idx_1];
-		struct xtensa_mpu_entry *entry_to_be_removed;
+		uint8_t idx_to_be_removed;
 
 		if (xtensa_mpu_entries_can_merge(entry_0, entry_1)) {
 			/*
@@ -241,14 +261,14 @@ static bool consolidate_entries(struct xtensa_mpu_entry *entries, uint8_t *first
 			 * they can be consolidated into one by removing the higher indexed
 			 * one.
 			 */
-			entry_to_be_removed = entry_1;
+			idx_to_be_removed = idx_1;
 		} else if (xtensa_mpu_entries_has_same_address(entry_0, entry_1)) {
 			/*
 			 * If both entries have the same address, the higher index
 			 * one always override the lower one. So remove the lower indexed
 			 * one.
 			 */
-			entry_to_be_removed = entry_0;
+			idx_to_be_removed = idx_0;
 		} else {
 			/* Nothing to remove, So move on to next pair. */
 			idx_0 = idx_1;
@@ -257,21 +277,7 @@ static bool consolidate_entries(struct xtensa_mpu_entry *entries, uint8_t *first
 			continue;
 		}
 
-		/*
-		 * We now have an entry to remove.
-		 */
-
-		/* Zero out everything so it will bubble up in the map. */
-		entry_to_be_removed->as.raw = 0;
-		entry_to_be_removed->at.raw = 0;
-
-		/* Use default access rights for disabled entries. */
-		entry_to_be_removed->at.p.access_rights = XTENSA_MPU_DEFAULT_ACCESS_RIGHTS;
-
-		/* Use default memory type for disabled entries. */
-		entry_to_be_removed->at.p.memory_type = XTENSA_MPU_DEFAULT_MEMORY_TYPE;
-
-		sort_entries(entries, new_first);
+		entry_remove(entries, new_first, idx_to_be_removed);
 
 		/* One fewer enabled entry. */
 		new_first++;
@@ -309,14 +315,14 @@ static bool consolidate_entries(struct xtensa_mpu_entry *entries, uint8_t *first
  * @retval 0 Successful in adding the region.
  * @retval -EINVAL Invalid values in function arguments.
  * @retval -ENOSPC Not enough free entries in the MPU map.
- * @retval -EFAULT Newly added entry not found after sorting.
  */
 static int mpu_map_region_add(struct xtensa_mpu_map *map,
 			      uintptr_t start_addr, uintptr_t end_addr,
 			      uint32_t access_rights, uint8_t *first_idx)
 {
 	int ret;
-	uint8_t idx_s, first_enabled_idx;
+	uint8_t first_enabled_idx;
+	uint8_t idx_s = 0;
 	uint8_t idx_e = 0;
 	uint32_t memory_type;
 	struct xtensa_mpu_entry *entry_slot_s, *entry_slot_e = NULL;
@@ -439,42 +445,28 @@ static int mpu_map_region_add(struct xtensa_mpu_map *map,
 	 */
 	if ((end_addr != END_OF_MEMORY_ADDR) && (entry_slot_e == NULL)) {
 		struct xtensa_mpu_entry *prev_entry;
-
-		/*
-		 * Put a new entry before the first enabled entry.
-		 * We will sort the entries later.
-		 */
-		first_enabled_idx--;
-
-		entry_slot_e = &entries[first_enabled_idx];
+		struct xtensa_mpu_entry new_entry = {0};
 
 		/*
 		 * Access rights and memory type will be populated later
 		 * as they need to preserve existing attributes. But be safe
 		 * and use default for now.
 		 */
-		xtensa_mpu_entry_set(entry_slot_e, end_addr, false,
-				     XTENSA_MPU_DEFAULT_ACCESS_RIGHTS,
+		xtensa_mpu_entry_set(&new_entry, end_addr, false, XTENSA_MPU_DEFAULT_ACCESS_RIGHTS,
 				     XTENSA_MPU_DEFAULT_MEMORY_TYPE);
 
-		/* Sort the list with newly added entry and find its position again. */
-		sort_entries(entries, first_enabled_idx);
-		entry_slot_e = find_exact_entry(entries, end_addr, first_enabled_idx, &idx_e);
+		idx_e = entry_insert(entries, first_enabled_idx, &new_entry);
+		first_enabled_idx--;
 
-		if (unlikely(entry_slot_e == NULL)) {
-			ret = -EFAULT;
-			goto out;
-		}
+		entry_slot_e = &entries[idx_e];
 
 		if (entry_slot_s != NULL) {
-			/* Starting slot has moved too. So find it again. */
-			entry_slot_s = find_exact_entry(entries, start_addr, first_enabled_idx,
-							&idx_s);
-
-			if (unlikely(entry_slot_s == NULL)) {
-				ret = -EFAULT;
-				goto out;
-			}
+			/*
+			 * Starting slot has a lower address, so it has been moved
+			 * down by one to make room for the new entry.
+			 */
+			idx_s--;
+			entry_slot_s = &entries[idx_s];
 		}
 
 		/*
@@ -506,25 +498,18 @@ static int mpu_map_region_add(struct xtensa_mpu_map *map,
 	 * add a new entry in the map.
 	 */
 	if (entry_slot_s == NULL) {
+		struct xtensa_mpu_entry new_entry = {0};
+
+		xtensa_mpu_entry_set(&new_entry, start_addr, true, access_rights, memory_type);
+
 		/*
-		 * Put a new entry before the first enabled entry.
-		 * We will sort the entries later.
+		 * The ending slot has a higher address, so it stays where it is
+		 * when inserting the new entry.
 		 */
+		idx_s = entry_insert(entries, first_enabled_idx, &new_entry);
 		first_enabled_idx--;
 
-		entry_slot_s = &entries[first_enabled_idx];
-
-		/* Set the attributes of the new entry */
-		xtensa_mpu_entry_set(entry_slot_s, start_addr, true, access_rights, memory_type);
-
-		/* Sort the list with newly added entry and find its position again. */
-		sort_entries(entries, first_enabled_idx);
-		entry_slot_s = find_exact_entry(entries, start_addr, first_enabled_idx, &idx_s);
-
-		if (unlikely(entry_slot_s == NULL)) {
-			ret = -EFAULT;
-			goto out;
-		}
+		entry_slot_s = &entries[idx_s];
 	} else {
 		/* Update attributes if there is an existing entry. */
 		xtensa_mpu_entry_set(entry_slot_s, start_addr, true, access_rights, memory_type);
@@ -725,7 +710,6 @@ static uint32_t find_boot_permission(const uintptr_t start, const uintptr_t end)
  * @retval 0 Successful in adding the region.
  * @retval -EINVAL Invalid values in function arguments.
  * @retval -ENOSPC Not enough free entries in the MPU map.
- * @retval -EFAULT Newly added entry not found after sorting.
  */
 static int mpu_map_region_restore(struct xtensa_mpu_map *map,
 				  uintptr_t start_addr, uintptr_t end_addr)
