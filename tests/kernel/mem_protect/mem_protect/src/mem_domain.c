@@ -461,6 +461,129 @@ ZTEST(mem_protect_domain, test_mem_domain_migration)
 	k_thread_join(&child_thread, K_FOREVER);
 }
 
+static void victim_entry(void *p1, void *p2, void *p3)
+{
+	ARG_UNUSED(p1);
+	ARG_UNUSED(p2);
+	ARG_UNUSED(p3);
+}
+
+static void abort_other_domain_entry(void *p1, void *p2, void *p3)
+{
+	k_thread_abort((k_tid_t)p1);
+
+	/* Must still have the partitions of test_domain */
+	rw_part_access(NULL, NULL, NULL);
+}
+
+/**
+ * @brief Verify that aborting a thread of another domain keeps the
+ *        caller's memory view.
+ *
+ * @ingroup kernel_memprotect_tests
+ *
+ * @details
+ * Aborting a user thread removes it from its memory domain. The thread
+ * doing the abort may belong to a different domain, and must keep exactly
+ * the access its own domain grants afterwards.
+ *
+ * Test steps:
+ * - Create a user thread in the default domain without starting it.
+ * - Spawn a user thread in the test domain that aborts it, then reads and
+ *   writes the read-write partitions of the test domain.
+ *
+ * Expected result:
+ * - The accesses after the abort succeed with no fault.
+ *
+ * @see k_thread_abort()
+ */
+ZTEST(mem_protect_domain, test_mem_domain_abort_other_domain_thread)
+{
+	static struct k_thread victim_thread;
+	static K_THREAD_STACK_DEFINE(victim_stack, KOBJECT_STACK_SIZE);
+
+	set_fault_valid(false);
+
+	k_thread_create(&victim_thread, victim_stack, K_THREAD_STACK_SIZEOF(victim_stack),
+			victim_entry, NULL, NULL, NULL, 0, K_USER, K_FOREVER);
+	zassert_equal_ptr(victim_thread.mem_domain_info.mem_domain, &k_mem_domain_default,
+			  "victim not in default domain");
+
+	k_thread_create(&child_thread, child_stack, K_THREAD_STACK_SIZEOF(child_stack),
+			abort_other_domain_entry, &victim_thread, NULL, NULL, 0, K_USER, K_FOREVER);
+	k_thread_name_set(&child_thread, "child_thread");
+	zassert_equal(k_mem_domain_add_thread(&test_domain, &child_thread), 0,
+		      "cannot add thread to test domain");
+	k_object_access_grant(&victim_thread, &child_thread);
+	k_thread_start(&child_thread);
+	k_thread_join(&child_thread, K_FOREVER);
+	zassert_equal(k_thread_join(&victim_thread, K_NO_WAIT), 0, "victim not aborted");
+}
+
+static K_SEM_DEFINE(move_sem, 0, 1);
+
+static void mover_entry(void *p1, void *p2, void *p3)
+{
+	zassert_equal(k_sem_take(&move_sem, K_FOREVER), 0, "k_sem_take failed");
+
+	/* Now a member of test_domain */
+	rw_part_access(p1, p2, p3);
+}
+
+/**
+ * @brief Verify that a thread moved into the running thread's domain
+ *        keeps access to its stack.
+ *
+ * @ingroup kernel_memprotect_tests
+ *
+ * @details
+ * Moving a user thread grants it its stack in the destination domain. When
+ * a thread of the destination domain is the one running, the moved thread
+ * must still find its stack accessible once it is scheduled from there.
+ *
+ * Test steps:
+ * - Start a user thread in the default domain that blocks on a semaphore.
+ * - Move the test thread into the test domain, then move the blocked
+ *   thread there too.
+ * - Release the semaphore so the moved thread returns to user mode and
+ *   accesses the read-write partitions of the test domain.
+ *
+ * Expected result:
+ * - The moved thread runs to completion with no fault.
+ *
+ * @see k_mem_domain_add_thread()
+ */
+ZTEST(mem_protect_domain, test_mem_domain_move_thread_into_running_domain)
+{
+	int prio = k_thread_priority_get(k_current_get()) - 1;
+
+	set_fault_valid(false);
+
+	k_thread_create(&child_thread, child_stack, K_THREAD_STACK_SIZEOF(child_stack), mover_entry,
+			NULL, NULL, NULL, prio, K_USER, K_FOREVER);
+	k_thread_name_set(&child_thread, "child_thread");
+	k_object_access_grant(&move_sem, &child_thread);
+
+	/*
+	 * Higher priority: runs until it blocks in k_sem_take() from user
+	 * mode. On SMP, it may still be running on another CPU when moved,
+	 * which test_mem_domain_migration covers already.
+	 */
+	k_thread_start(&child_thread);
+	k_yield();
+
+	zassert_equal(k_mem_domain_add_thread(&test_domain, k_current_get()), 0,
+		      "cannot add test thread to test domain");
+	zassert_equal(k_mem_domain_add_thread(&test_domain, &child_thread), 0,
+		      "cannot add thread to test domain");
+
+	k_sem_give(&move_sem);
+	k_thread_join(&child_thread, K_FOREVER);
+
+	zassert_equal(k_mem_domain_add_thread(&k_mem_domain_default, k_current_get()), 0,
+		      "cannot move test thread back to default domain");
+}
+
 /**
  * @brief Test system assert when new partition overlaps the existing partition
  *
