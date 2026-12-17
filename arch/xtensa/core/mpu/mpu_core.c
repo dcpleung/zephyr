@@ -985,7 +985,37 @@ out:
 	return ret;
 }
 
-int arch_buffer_validate(const void *addr, size_t size, int write)
+/** Access rights allowing user mode reads. */
+#define MPU_RIGHTS_USER_READ                                                                       \
+	(BIT(XTENSA_MPU_ACCESS_P_RW_U_RWX) | BIT(XTENSA_MPU_ACCESS_P_RW_U_RO) |                    \
+	 BIT(XTENSA_MPU_ACCESS_P_RWX_U_RX) | BIT(XTENSA_MPU_ACCESS_P_RO_U_RO) |                    \
+	 BIT(XTENSA_MPU_ACCESS_P_RX_U_RX) | BIT(XTENSA_MPU_ACCESS_P_RW_U_RW) |                     \
+	 BIT(XTENSA_MPU_ACCESS_P_RWX_U_RWX))
+
+/** Access rights allowing user mode writes. */
+#define MPU_RIGHTS_USER_WRITE                                                                      \
+	(BIT(XTENSA_MPU_ACCESS_P_WO_U_WO) | BIT(XTENSA_MPU_ACCESS_P_RW_U_RWX) |                    \
+	 BIT(XTENSA_MPU_ACCESS_P_RW_U_RW) | BIT(XTENSA_MPU_ACCESS_P_RWX_U_RWX))
+
+/** Access rights allowing kernel mode reads. */
+#define MPU_RIGHTS_KERNEL_READ                                                                     \
+	(BIT(XTENSA_MPU_ACCESS_P_RO_U_NA) | BIT(XTENSA_MPU_ACCESS_P_RX_U_NA) |                     \
+	 BIT(XTENSA_MPU_ACCESS_P_RW_U_NA) | BIT(XTENSA_MPU_ACCESS_P_RWX_U_NA) |                    \
+	 MPU_RIGHTS_USER_READ)
+
+/**
+ * Check the access rights of a memory region in the loaded MPU map.
+ *
+ * @param addr Start address of the region.
+ * @param size Size of the region.
+ * @param rights_mask Bitmask of the allowed access rights, BIT(rights) for
+ *                    each of them.
+ *
+ * @retval 0 All of the region has allowed access rights.
+ * @retval -EINVAL The region wraps around the address space.
+ * @retval -EPERM Part of the region has other access rights.
+ */
+static int mpu_buffer_check(const void *addr, size_t size, uint32_t rights_mask)
 {
 	uintptr_t aligned_addr;
 	size_t aligned_size, addr_offset;
@@ -1006,9 +1036,9 @@ int arch_buffer_validate(const void *addr, size_t size, int write)
 		goto out;
 	}
 
-	for (size_t offset = 0; offset < aligned_size;
-	     offset += XCHAL_MPU_ALIGN) {
+	for (size_t offset = 0; offset < aligned_size; offset += XCHAL_MPU_ALIGN) {
 		uint32_t probed = xtensa_pptlb_probe(aligned_addr + offset);
+		uint32_t access_rights;
 
 		if ((probed & XTENSA_MPU_PROBE_VALID_ENTRY_MASK) == 0U) {
 			/* There is no foreground or background entry associated
@@ -1018,47 +1048,12 @@ int arch_buffer_validate(const void *addr, size_t size, int write)
 			goto out;
 		}
 
-		uint8_t access_rights = (probed & XTENSA_MPU_PPTLB_ACCESS_RIGHTS_MASK)
-					>> XTENSA_MPU_PPTLB_ACCESS_RIGHTS_SHIFT;
+		access_rights = (probed & XTENSA_MPU_PPTLB_ACCESS_RIGHTS_MASK) >>
+				XTENSA_MPU_PPTLB_ACCESS_RIGHTS_SHIFT;
 
-		if (write) {
-			/* Need to check write permission. */
-			switch (access_rights) {
-			case XTENSA_MPU_ACCESS_P_WO_U_WO:
-				__fallthrough;
-			case XTENSA_MPU_ACCESS_P_RW_U_RWX:
-				__fallthrough;
-			case XTENSA_MPU_ACCESS_P_RW_U_RW:
-				__fallthrough;
-			case XTENSA_MPU_ACCESS_P_RWX_U_RWX:
-				/* These permissions are okay. */
-				break;
-			default:
-				ret = -EPERM;
-				goto out;
-			}
-		} else {
-			/* Only check read permission. */
-			switch (access_rights) {
-			case XTENSA_MPU_ACCESS_P_RW_U_RWX:
-				__fallthrough;
-			case XTENSA_MPU_ACCESS_P_RW_U_RO:
-				__fallthrough;
-			case XTENSA_MPU_ACCESS_P_RWX_U_RX:
-				__fallthrough;
-			case XTENSA_MPU_ACCESS_P_RO_U_RO:
-				__fallthrough;
-			case XTENSA_MPU_ACCESS_P_RX_U_RX:
-				__fallthrough;
-			case XTENSA_MPU_ACCESS_P_RW_U_RW:
-				__fallthrough;
-			case XTENSA_MPU_ACCESS_P_RWX_U_RWX:
-				/* These permissions are okay. */
-				break;
-			default:
-				ret = -EPERM;
-				goto out;
-			}
+		if ((rights_mask & BIT(access_rights)) == 0U) {
+			ret = -EPERM;
+			goto out;
 		}
 	}
 
@@ -1068,74 +1063,15 @@ out:
 	return ret;
 }
 
+int arch_buffer_validate(const void *addr, size_t size, int write)
+{
+	return mpu_buffer_check(addr, size,
+				(write != 0) ? MPU_RIGHTS_USER_WRITE : MPU_RIGHTS_USER_READ);
+}
+
 bool xtensa_buffer_is_kernel_readable(const void *addr, size_t size)
 {
-	uintptr_t aligned_addr;
-	size_t aligned_size, addr_offset;
-	bool ret = false;
-
-	/* addr/size arbitrary, fix this up into an aligned region */
-	aligned_addr = ROUND_DOWN((uintptr_t)addr, XCHAL_MPU_ALIGN);
-	addr_offset = (uintptr_t)addr - aligned_addr;
-
-	if (size_add_overflow(size, addr_offset, &aligned_size) ||
-	    (size > (UINTPTR_MAX - (uintptr_t)addr))) {
-		goto out;
-	}
-
-	aligned_size = ROUND_UP(size + addr_offset, XCHAL_MPU_ALIGN);
-	if (aligned_size < size) {
-		/* Round-up wrapped */
-		goto out;
-	}
-
-	for (size_t offset = 0; offset < aligned_size; offset += XCHAL_MPU_ALIGN) {
-		uint32_t probed = xtensa_pptlb_probe(aligned_addr + offset);
-
-		if ((probed & XTENSA_MPU_PROBE_VALID_ENTRY_MASK) == 0U) {
-			/* There is no foreground or background entry associated
-			 * with the region.
-			 */
-			goto out;
-		}
-
-		uint8_t access_rights = (probed & XTENSA_MPU_PPTLB_ACCESS_RIGHTS_MASK) >>
-					XTENSA_MPU_PPTLB_ACCESS_RIGHTS_SHIFT;
-
-		/* The region must be readable in privileged (kernel) mode. */
-		switch (access_rights) {
-		case XTENSA_MPU_ACCESS_P_RO_U_NA:
-			__fallthrough;
-		case XTENSA_MPU_ACCESS_P_RX_U_NA:
-			__fallthrough;
-		case XTENSA_MPU_ACCESS_P_RW_U_NA:
-			__fallthrough;
-		case XTENSA_MPU_ACCESS_P_RWX_U_NA:
-			__fallthrough;
-		case XTENSA_MPU_ACCESS_P_RW_U_RWX:
-			__fallthrough;
-		case XTENSA_MPU_ACCESS_P_RW_U_RO:
-			__fallthrough;
-		case XTENSA_MPU_ACCESS_P_RWX_U_RX:
-			__fallthrough;
-		case XTENSA_MPU_ACCESS_P_RO_U_RO:
-			__fallthrough;
-		case XTENSA_MPU_ACCESS_P_RX_U_RX:
-			__fallthrough;
-		case XTENSA_MPU_ACCESS_P_RW_U_RW:
-			__fallthrough;
-		case XTENSA_MPU_ACCESS_P_RWX_U_RWX:
-			/* These permissions are okay. */
-			break;
-		default:
-			goto out;
-		}
-	}
-
-	ret = true;
-
-out:
-	return ret;
+	return mpu_buffer_check(addr, size, MPU_RIGHTS_KERNEL_READ) == 0;
 }
 
 /**
