@@ -34,21 +34,17 @@
 
 #define ACE_INTC_IRQ DT_IRQN(DT_NODELABEL(ace_intc))
 
-#ifdef CONFIG_XTENSA_MMU
-#define IPI_TLB_FLUSH 0x01
+#if defined(CONFIG_XTENSA_MMU) && (CONFIG_MP_MAX_NUM_CPUS > 1)
+/* CPUs with a pending TLB flush request, one bit per CPU. The request is not
+ * part of the IDC message, which can be overwritten or not delivered when a
+ * new message is sent while the previous one is still being processed.
+ */
+static atomic_t tlb_flush_pending;
 #endif
 
 static void ipc_isr(void *arg)
 {
 	uint32_t cpu_id = arch_proc_id();
-
-#if defined(CONFIG_XTENSA_MMU) && (CONFIG_MP_MAX_NUM_CPUS > 1)
-	uint32_t msg = IDC[cpu_id].agents[0].ipc.tdr & ~INTEL_ADSP_IPC_BUSY;
-
-	if (msg == IPI_TLB_FLUSH) {
-		xtensa_mmu_tlb_shootdown();
-	}
-#endif
 
 	/*
 	 * Clearing the BUSY bits in both TDR and TDA are needed to
@@ -58,9 +54,18 @@ static void ipc_isr(void *arg)
 	 * the IDC message (and thus will not send another one).
 	 * On TDR, it is to write one to clear, while on TDA, it is
 	 * to write zero to clear.
+	 *
+	 * Complete the message before handling the requests, so that a
+	 * message sent from now on raises a new interrupt and is not lost.
 	 */
 	IDC[cpu_id].agents[0].ipc.tdr = INTEL_ADSP_IPC_BUSY;
 	IDC[cpu_id].agents[0].ipc.tda = 0;
+
+#if defined(CONFIG_XTENSA_MMU) && (CONFIG_MP_MAX_NUM_CPUS > 1)
+	if (atomic_test_and_clear_bit(&tlb_flush_pending, (int)cpu_id)) {
+		xtensa_mmu_tlb_shootdown();
+	}
+#endif
 
 #ifdef CONFIG_SMP
 	void z_sched_ipi(void);
@@ -232,7 +237,9 @@ static void send_ipi(uint32_t msg, uint32_t cpu_bitmap)
 #if defined(CONFIG_XTENSA_MMU) && (CONFIG_MP_MAX_NUM_CPUS > 1)
 void xtensa_mmu_tlb_ipi(void)
 {
-	send_ipi(IPI_TLB_FLUSH, IPI_ALL_CPUS_MASK);
+	/* Called with interrupts locked, so the current CPU cannot change. */
+	atomic_or(&tlb_flush_pending, (atomic_val_t)(IPI_ALL_CPUS_MASK & ~BIT(arch_proc_id())));
+	send_ipi(0, IPI_ALL_CPUS_MASK);
 }
 #endif
 
