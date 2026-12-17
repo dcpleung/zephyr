@@ -418,6 +418,32 @@ bool xtensa_mpu_entries_has_same_attributes(const struct xtensa_mpu_entry *entry
 }
 
 /**
+ * @brief Test if two consecutive MPU entries describe the same permissions.
+ *
+ * Disabled entries defer to the background map, whatever their access
+ * rights and memory type fields contain. So two disabled entries are
+ * equivalent, while an enabled entry and a disabled one never are.
+ *
+ * @param entry1 MPU entry #1.
+ * @param entry2 MPU entry #2.
+ *
+ * @return True if the region of @p entry2 can be merged into the one of
+ *         @p entry1, false otherwise.
+ */
+static inline bool xtensa_mpu_entries_can_merge(const struct xtensa_mpu_entry *entry1,
+						const struct xtensa_mpu_entry *entry2)
+{
+	bool enabled1 = xtensa_mpu_entry_enable_get(entry1);
+	bool enabled2 = xtensa_mpu_entry_enable_get(entry2);
+
+	if (!enabled1 && !enabled2) {
+		return true;
+	}
+
+	return enabled1 && enabled2 && xtensa_mpu_entries_has_same_attributes(entry1, entry2);
+}
+
+/**
  * @brief Test if two entries has the same addresses.
  *
  * @param entry1 MPU entry #1.

@@ -234,9 +234,10 @@ static bool consolidate_entries(struct xtensa_mpu_entry *entries, uint8_t *first
 		struct xtensa_mpu_entry *entry_1 = &entries[idx_1];
 		struct xtensa_mpu_entry *entry_to_be_removed;
 
-		if (xtensa_mpu_entries_has_same_attributes(entry_0, entry_1)) {
+		if (xtensa_mpu_entries_can_merge(entry_0, entry_1)) {
 			/*
-			 * If both entry has same attributes (access_rights and memory type),
+			 * If both entries describe the same permissions (both disabled,
+			 * or both enabled with the same access rights and memory type),
 			 * they can be consolidated into one by removing the higher indexed
 			 * one.
 			 */
