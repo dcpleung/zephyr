@@ -292,7 +292,7 @@ struct xtensa_mpu_range {
 
 	/** Access rights for the memory region. */
 	const uint8_t access_rights:4;
-} __packed;
+};
 
 /**
  * Struct to describe the memory type of a memory region [start, end).
