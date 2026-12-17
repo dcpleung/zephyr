@@ -34,6 +34,16 @@ BUILD_ASSERT((CONFIG_PRIVILEGED_STACK_SIZE > 0) &&
 /** MPU foreground map for kernel mode. */
 static struct xtensa_mpu_map xtensa_mpu_map_fg_kernel;
 
+/**
+ * MPU map currently programmed into the hardware.
+ *
+ * The hardware MPU is per-CPU state; a single pointer is valid only because
+ * the MPU code does not support SMP. Anything writing the MPU or losing its
+ * state, e.g. through power gating, must go through mpu_map_write() or reset
+ * this to NULL, which forces the next map to be written.
+ */
+static struct xtensa_mpu_map *xtensa_mpu_loaded_map;
+
 /** Make sure write to the MPU region is atomic. */
 static struct k_spinlock xtensa_mpu_lock;
 
@@ -579,6 +589,8 @@ static inline void mpu_map_write(struct xtensa_mpu_map *map)
 	/* Make the new map effective for instruction fetches. */
 	barrier_isync_fence_full();
 
+	xtensa_mpu_loaded_map = map;
+
 	k_spin_unlock(&xtensa_mpu_lock, key);
 }
 
@@ -586,29 +598,33 @@ static inline void mpu_map_write(struct xtensa_mpu_map *map)
 /**
  * Write the MPU map associated with the thread.
  *
+ * This is called when switching to a thread. Nothing is written if the
+ * thread's map is already the one in the hardware: maps are written again
+ * when edited, see mpu_map_sync().
+ *
  * @param thread Pointer to thread with MPU map.
  */
 void xtensa_mpu_thread_map_write(struct k_thread *thread)
 {
 	struct xtensa_mpu_map *map = thread->arch.mpu_map;
 
-	mpu_map_write(map);
+	if (map != xtensa_mpu_loaded_map) {
+		mpu_map_write(map);
+	}
 }
 
 /**
  * Reprogram the MPU if a map is the map in use.
  *
- * The MPU holds the map of the running thread. This must be called after
- * editing a map so the hardware does not keep a stale copy of it.
+ * This must be called after editing a map so the hardware does not keep a
+ * stale copy of it.
  *
  * @param map Pointer to the edited MPU map.
  */
 static void mpu_map_sync(struct xtensa_mpu_map *map)
 {
-	struct k_thread *cur_thread = _current_cpu->current;
-
-	if (cur_thread->arch.mpu_map == map) {
-		xtensa_mpu_thread_map_write(cur_thread);
+	if (map == xtensa_mpu_loaded_map) {
+		mpu_map_write(map);
 	}
 }
 #endif /* CONFIG_USERSPACE */
@@ -724,6 +740,11 @@ static int mpu_map_region_restore(struct xtensa_mpu_map *map,
 
 int arch_mem_domain_init(struct k_mem_domain *domain)
 {
+	/* The hardware no longer holds this map if it was loaded. */
+	if (xtensa_mpu_loaded_map == &domain->arch.mpu_map) {
+		xtensa_mpu_loaded_map = NULL;
+	}
+
 	domain->arch.mpu_map = xtensa_mpu_map_fg_kernel;
 
 	return 0;
@@ -748,7 +769,6 @@ int arch_mem_domain_partition_remove(struct k_mem_domain *domain,
 {
 	int ret;
 	uint32_t perm;
-	struct k_thread *cur_thread;
 	struct xtensa_mpu_map *map = &domain->arch.mpu_map;
 	struct k_mem_partition *partition = &domain->partitions[partition_id];
 	uintptr_t end_addr = partition->start + partition->size;
@@ -814,14 +834,7 @@ int arch_mem_domain_partition_remove(struct k_mem_domain *domain,
 	 */
 	ret = mpu_map_region_add(map, partition->start, end_addr, perm, NULL);
 
-	/*
-	 * Need to update hardware MPU regions if we are removing
-	 * partition from the domain of the current running thread.
-	 */
-	cur_thread = _current_cpu->current;
-	if (cur_thread->mem_domain_info.mem_domain == domain) {
-		xtensa_mpu_thread_map_write(cur_thread);
-	}
+	mpu_map_sync(map);
 
 out:
 	return ret;
@@ -831,7 +844,6 @@ int arch_mem_domain_partition_add(struct k_mem_domain *domain,
 				  uint32_t partition_id)
 {
 	int ret;
-	struct k_thread *cur_thread;
 	struct xtensa_mpu_map *map = &domain->arch.mpu_map;
 	struct k_mem_partition *partition = &domain->partitions[partition_id];
 	uintptr_t end_addr = partition->start + partition->size;
@@ -844,19 +856,7 @@ int arch_mem_domain_partition_add(struct k_mem_domain *domain,
 	ret = mpu_map_region_add(map, partition->start, end_addr,
 				 (uint8_t)partition->attr, NULL);
 
-	/*
-	 * Need to update hardware MPU regions if we are removing
-	 * partition from the domain of the current running thread.
-	 *
-	 * Note that this function can be called with dummy thread
-	 * at boot so we need to avoid writing MPU regions to
-	 * hardware.
-	 */
-	cur_thread = _current_cpu->current;
-	if (((cur_thread->base.thread_state & _THREAD_DUMMY) != _THREAD_DUMMY) &&
-	    (cur_thread->mem_domain_info.mem_domain == domain)) {
-		xtensa_mpu_thread_map_write(cur_thread);
-	}
+	mpu_map_sync(map);
 
 out:
 	return ret;
@@ -1187,6 +1187,9 @@ void xtensa_user_stack_perms(struct k_thread *thread)
 	if (ret != 0) {
 		arch_syscall_oops(NULL);
 	}
+
+	/* The map is the one in use, and has just been edited. */
+	mpu_map_write(thread->arch.mpu_map);
 }
 
 #endif /* CONFIG_USERSPACE */

@@ -278,18 +278,14 @@ xtensa_userspace_enter:
 	l32i a6, a1, 24
 	call4 xtensa_user_stack_perms
 
-	l32i a6, a1, 24
 #ifdef CONFIG_XTENSA_MMU
+	l32i a6, a1, 24
 #ifdef CONFIG_XTENSA_MMU_FLUSH_AUTOREFILL_DTLBS_ON_SWAP
 	call4 xtensa_swap_update_page_tables
 #else
 	SWAP_PAGE_TABLE a6, a3, a7
 #endif
 #endif
-#ifdef CONFIG_XTENSA_MPU
-	call4 xtensa_mpu_thread_map_write
-#endif
-
 #if XCHAL_HAVE_THREADPTR
 #ifdef CONFIG_THREAD_LOCAL_STORAGE
 	rur.threadptr a3

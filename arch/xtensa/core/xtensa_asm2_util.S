@@ -271,7 +271,7 @@ xtensa_switch:
 	rsr a6, ZSR_CPU
 	l32i a6, a6, ___cpu_t_current_OFFSET
 
-#if defined(CONFIG_XTENSA_MPU) || defined(CONFIG_XTENSA_MMU_FLUSH_AUTOREFILL_DTLBS_ON_SWAP)
+#ifdef CONFIG_XTENSA_MMU_FLUSH_AUTOREFILL_DTLBS_ON_SWAP
 	/* With MMU, SWAP_PAGE_TABLE is pretty lightweight so there is
 	 * no need for all these extra code to skip swapping.
 	 */
@@ -287,11 +287,10 @@ xtensa_switch:
 	l32i a7, a7, _thread_offset_to_mem_domain
 
 	/* If both threads are using the same memory domain,
-	 * skip swapping page table or MPU entries as they
-	 * are the same.
+	 * skip swapping page table as they are the same.
 	 */
 	beq a5, a7, __switch_swap_same_domain
-#endif /* CONFIG_XTENSA_MPU || CONFIG_XTENSA_MMU_FLUSH_AUTOREFILL_DTLBS_ON_SWAP */
+#endif /* CONFIG_XTENSA_MMU_FLUSH_AUTOREFILL_DTLBS_ON_SWAP */
 
 	s32i a4, a1, 0
 
@@ -303,14 +302,15 @@ xtensa_switch:
 #endif
 #endif
 #ifdef CONFIG_XTENSA_MPU
+	/* This does nothing if the incoming thread's map is loaded. */
 	call4 xtensa_mpu_thread_map_write
 #endif
 
 	l32i a4, a1, 0
 
-#if defined(CONFIG_XTENSA_MPU) || defined(CONFIG_XTENSA_MMU_FLUSH_AUTOREFILL_DTLBS_ON_SWAP)
+#ifdef CONFIG_XTENSA_MMU_FLUSH_AUTOREFILL_DTLBS_ON_SWAP
 __switch_swap_same_domain:
-#endif /* CONFIG_XTENSA_MPU || CONFIG_XTENSA_MMU_FLUSH_AUTOREFILL_DTLBS_ON_SWAP */
+#endif /* CONFIG_XTENSA_MMU_FLUSH_AUTOREFILL_DTLBS_ON_SWAP */
 	l32i a7, a1, 12
 	l32i a6, a1, 8
 	l32i a5, a1, 4
