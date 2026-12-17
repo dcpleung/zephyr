@@ -47,13 +47,13 @@
 #define XTENSA_MPU_ENTRY_REG_ENABLE_SHIFT		0U
 
 /** Bit mask of enable bit in MPU entry register. */
-#define XTENSA_MPU_ENTRY_REG_ENABLE_MASK		BIT(XTENSA_MPU_ENTRY_ENABLE_SHIFT)
+#define XTENSA_MPU_ENTRY_REG_ENABLE_MASK		BIT(XTENSA_MPU_ENTRY_REG_ENABLE_SHIFT)
 
 /** Number of bits to shift for lock bit in MPU entry register. */
 #define XTENSA_MPU_ENTRY_REG_LOCK_SHIFT			1U
 
 /** Bit mask of lock bit in MPU entry register. */
-#define XTENSA_MPU_ENTRY_REG_LOCK_MASK			BIT(XTENSA_MPU_ENTRY_LOCK_SHIFT)
+#define XTENSA_MPU_ENTRY_REG_LOCK_MASK			BIT(XTENSA_MPU_ENTRY_REG_LOCK_SHIFT)
 
 /** Number of bits to shift for access rights in MPU entry register. */
 #define XTENSA_MPU_ENTRY_REG_ACCESS_RIGHTS_SHIFT	8U
@@ -124,7 +124,7 @@
 		.as.p.enable = en, \
 		.as.p.lock = 0, \
 		.as.p.mbz = 0, \
-		.as.p.start_addr = (saddr >> XTENSA_MPU_ENTRY_START_ADDR_SHIFT), \
+		.as.p.start_addr = ((saddr) >> XTENSA_MPU_ENTRY_REG_START_ADDR_SHIFT), \
 		.at.p.segment = 0, \
 		.at.p.mbz1 = 0, \
 		.at.p.access_rights = rights, \
