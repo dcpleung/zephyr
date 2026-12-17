@@ -889,8 +889,12 @@ int arch_mem_domain_thread_add(struct k_thread *thread)
 
 	bool is_user = k_thread_is_user_thread(thread);
 	bool is_migration = (old_map != NULL) && is_user;
+	uintptr_t stack_end_addr = thread->stack_info.start + thread->stack_info.size;
 
-	thread->arch.mpu_map = &domain->arch.mpu_map;
+	if (stack_end_addr < thread->stack_info.start) {
+		/* Account for wrapping around back to 0. */
+		stack_end_addr = END_OF_MEMORY_ADDR;
+	}
 
 	/*
 	 * If we are migrating from one memory domain to another, we need to
@@ -901,32 +905,39 @@ int arch_mem_domain_thread_add(struct k_thread *thread)
 	 * xtensa_user_stack_perms().
 	 */
 	if (is_migration) {
-		uintptr_t stack_end_addr = thread->stack_info.start + thread->stack_info.size;
-
-		if (stack_end_addr < thread->stack_info.start) {
-			/* Account for wrapping around back to 0. */
-			stack_end_addr = END_OF_MEMORY_ADDR;
-		}
-
-		/* Add stack to new domain's MPU map. */
+		/*
+		 * Add stack to new domain's MPU map. This fails if there are
+		 * no more available slots in the map, in which case the thread
+		 * must keep running with its old map. A failed attempt may
+		 * have consolidated the new map, which does not change the
+		 * permissions it describes.
+		 */
 		ret = mpu_map_region_add(&domain->arch.mpu_map,
 					 thread->stack_info.start, stack_end_addr,
 					 XTENSA_MPU_ACCESS_P_RW_U_RW,
 					 NULL);
+		if (ret != 0) {
+			goto out;
+		}
+	}
 
-		/* Probably this fails due to no more available slots in MPU map. */
-		__ASSERT_NO_MSG(ret == 0);
+	thread->arch.mpu_map = &domain->arch.mpu_map;
 
+	if (is_migration) {
 		/*
 		 * Remove stack from old MPU map by...
 		 * "adding" a new memory region to the map
 		 * as this carves a hole in the existing map.
+		 *
+		 * This only fails if consolidation has removed the entries
+		 * marking the stack boundaries and no slot is left to add
+		 * them back. The thread is a member of the new domain
+		 * nonetheless, so this is not reported to the caller.
 		 */
 		ret = mpu_map_region_restore(old_map,
 					     thread->stack_info.start, stack_end_addr);
-
-		/* Probably this fails due to no more available slots in MPU map. */
 		__ASSERT_NO_MSG(ret == 0);
+		ret = 0;
 	}
 
 	/*
@@ -941,6 +952,7 @@ int arch_mem_domain_thread_add(struct k_thread *thread)
 		mpu_map_sync(old_map);
 	}
 
+out:
 	return ret;
 }
 
