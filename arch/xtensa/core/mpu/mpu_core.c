@@ -44,6 +44,14 @@ static struct xtensa_mpu_map xtensa_mpu_map_fg_kernel;
  */
 static struct xtensa_mpu_map *xtensa_mpu_loaded_map;
 
+/**
+ * Index of the first MPU entry in use in the hardware.
+ *
+ * Entries below it are all zero. Starting at 0 makes the first write clear
+ * all entries, including those programmed by the reset code.
+ */
+static uint8_t xtensa_mpu_hw_first_idx;
+
 /** Make sure write to the MPU region is atomic. */
 static struct k_spinlock xtensa_mpu_lock;
 
@@ -145,28 +153,6 @@ static struct xtensa_mpu_entry *find_exact_entry(struct xtensa_mpu_entry *entrie
 	}
 
 	return ret;
-}
-
-/**
- * Find the first enabled MPU entry.
- *
- * @param entries Array of MPU entries with XTENSA_MPU_NUM_ENTRIES elements.
- *
- * @return Index of the first enabled entry.
- * @retval XTENSA_MPU_NUM_ENTRIES if no entry is enabled.
- */
-static inline uint8_t find_first_enabled_entry(const struct xtensa_mpu_entry *entries)
-{
-	int first_enabled_idx;
-
-	for (first_enabled_idx = 0; first_enabled_idx < XTENSA_MPU_NUM_ENTRIES;
-	     first_enabled_idx++) {
-		if (entries[first_enabled_idx].as.p.enable) {
-			break;
-		}
-	}
-
-	return first_enabled_idx;
 }
 
 /**
@@ -321,7 +307,6 @@ static bool consolidate_entries(struct xtensa_mpu_entry *entries, uint8_t *first
  * @param[in] start_addr Start address of the region.
  * @param[in] end_addr End address of the region.
  * @param[in] access_rights Access rights of this region.
- * @param[out] first_idx Return index of first enabled entry if not NULL.
  *
  * @retval 0 Successful in adding the region.
  * @retval -EINVAL Invalid values in function arguments.
@@ -329,10 +314,10 @@ static bool consolidate_entries(struct xtensa_mpu_entry *entries, uint8_t *first
  */
 static int mpu_map_region_add(struct xtensa_mpu_map *map,
 			      uintptr_t start_addr, uintptr_t end_addr,
-			      uint32_t access_rights, uint8_t *first_idx)
+			      uint32_t access_rights)
 {
 	int ret;
-	uint8_t first_enabled_idx;
+	uint8_t first_enabled_idx = map->first_enabled_idx;
 	uint8_t idx_s = 0;
 	uint8_t idx_e = 0;
 	uint32_t memory_type;
@@ -347,7 +332,6 @@ static int mpu_map_region_add(struct xtensa_mpu_map *map,
 
 	memory_type = find_memory_type(start_addr, end_addr);
 
-	first_enabled_idx = find_first_enabled_entry(entries);
 	if (first_enabled_idx >= XTENSA_MPU_NUM_ENTRIES) {
 		/*
 		 * Map is empty and has not been populated. We can simply
@@ -546,13 +530,12 @@ static int mpu_map_region_add(struct xtensa_mpu_map *map,
 	}
 
 end:
-	if (first_idx != NULL) {
-		*first_idx = first_enabled_idx;
-	}
-
 	ret = 0;
 
 out:
+	/* This may have changed even on failure, after consolidating the map. */
+	map->first_enabled_idx = first_enabled_idx;
+
 	return ret;
 }
 
@@ -572,19 +555,33 @@ static inline void mpu_map_write(struct xtensa_mpu_map *map)
 	 * Clear MPU entries first, then write MPU entries in reverse order.
 	 *
 	 * Remember that the boundary of each memory region is marked by
-	 * two consecutive entries, and that the addresses of all entries
-	 * must not be in descending order (i.e. equal or increasing).
-	 * To ensure this, we clear out the entries first then write them
-	 * in reverse order. This avoids any intermediate invalid
-	 * configuration with regard to ordering.
+	 * two consecutive entries, and that the addresses of all entries,
+	 * enabled or not, must not be in descending order (i.e. equal or
+	 * increasing). To ensure this, we clear out the entries first then
+	 * write them in reverse order. This avoids any intermediate invalid
+	 * configuration with regard to ordering:
+	 *
+	 * - Entries below xtensa_mpu_hw_first_idx are already zero, so
+	 *   clearing the others in ascending order only ever puts a zero
+	 *   address above zero addresses.
+	 *
+	 * - When writing an entry in descending order, all entries below it
+	 *   are zero and all entries above it have their final, sorted,
+	 *   values.
+	 *
+	 * Entries below the first one in use in the map have a zero start
+	 * address and are disabled in the map too, so they do not need to be
+	 * written.
 	 */
-	for (entry = 0; entry < XTENSA_MPU_NUM_ENTRIES; entry++) {
+	for (entry = xtensa_mpu_hw_first_idx; entry < XTENSA_MPU_NUM_ENTRIES; entry++) {
 		xtensa_mpu_entry_write((uint32_t)entry, 0U);
 	}
 
-	for (entry = XTENSA_MPU_NUM_ENTRIES - 1; entry >= 0; entry--) {
+	for (entry = XTENSA_MPU_NUM_ENTRIES - 1; entry >= (int)map->first_enabled_idx; entry--) {
 		xtensa_mpu_entry_write(map->entries[entry].at.raw, map->entries[entry].as.raw);
 	}
+
+	xtensa_mpu_hw_first_idx = map->first_enabled_idx;
 
 	/* Make the new map effective for instruction fetches. */
 	barrier_isync_fence_full();
@@ -635,7 +632,6 @@ static void mpu_map_sync(struct xtensa_mpu_map *map)
 void xtensa_mpu_init(void)
 {
 	unsigned int entry;
-	uint8_t first_enabled_idx = XTENSA_MPU_NUM_ENTRIES;
 
 	/* Disable all foreground segments before we start configuration. */
 	xtensa_mpu_mpuenb_write(0);
@@ -661,6 +657,8 @@ void xtensa_mpu_init(void)
 		xtensa_mpu_map_fg_kernel.entries[entry] = ent;
 	}
 
+	xtensa_mpu_map_fg_kernel.first_enabled_idx = XTENSA_MPU_NUM_ENTRIES;
+
 	/*
 	 * Add necessary MPU entries for the memory regions of Zephyr image.
 	 */
@@ -669,7 +667,7 @@ void xtensa_mpu_init(void)
 
 		int ret = mpu_map_region_add(&xtensa_mpu_map_fg_kernel,
 					     range->start, range->end,
-					     range->access_rights, &first_enabled_idx);
+					     range->access_rights);
 
 		ARG_UNUSED(ret);
 		__ASSERT(ret == 0, "Unable to add region [0x%08x, 0x%08x): %d",
@@ -679,7 +677,8 @@ void xtensa_mpu_init(void)
 	}
 
 	/* Consolidate entries so we have a compact map at boot. */
-	(void)consolidate_entries(xtensa_mpu_map_fg_kernel.entries, &first_enabled_idx);
+	(void)consolidate_entries(xtensa_mpu_map_fg_kernel.entries,
+				  &xtensa_mpu_map_fg_kernel.first_enabled_idx);
 
 	/* Write the map into hardware. There is no turning back now. */
 	mpu_map_write(&xtensa_mpu_map_fg_kernel);
@@ -735,7 +734,7 @@ static int mpu_map_region_restore(struct xtensa_mpu_map *map,
 {
 	uint32_t access_rights = find_boot_permission(start_addr, end_addr);
 
-	return mpu_map_region_add(map, start_addr, end_addr, access_rights, NULL);
+	return mpu_map_region_add(map, start_addr, end_addr, access_rights);
 }
 
 int arch_mem_domain_init(struct k_mem_domain *domain)
@@ -832,7 +831,7 @@ int arch_mem_domain_partition_remove(struct k_mem_domain *domain,
 	 * be updated with the default attributes. Or new entries
 	 * will be added to carve a hole in existing regions.
 	 */
-	ret = mpu_map_region_add(map, partition->start, end_addr, perm, NULL);
+	ret = mpu_map_region_add(map, partition->start, end_addr, perm);
 
 	mpu_map_sync(map);
 
@@ -854,7 +853,7 @@ int arch_mem_domain_partition_add(struct k_mem_domain *domain,
 	}
 
 	ret = mpu_map_region_add(map, partition->start, end_addr,
-				 (uint8_t)partition->attr, NULL);
+				 (uint8_t)partition->attr);
 
 	mpu_map_sync(map);
 
@@ -902,8 +901,7 @@ int arch_mem_domain_thread_add(struct k_thread *thread)
 		 */
 		ret = mpu_map_region_add(&domain->arch.mpu_map,
 					 thread->stack_info.start, stack_end_addr,
-					 XTENSA_MPU_ACCESS_P_RW_U_RW,
-					 NULL);
+					 XTENSA_MPU_ACCESS_P_RW_U_RW);
 		if (ret != 0) {
 			goto out;
 		}
@@ -1165,8 +1163,7 @@ void xtensa_user_stack_perms(struct k_thread *thread)
 	/* Add stack to new domain's MPU map. */
 	ret = mpu_map_region_add(thread->arch.mpu_map,
 				 thread->stack_info.start, stack_end_addr,
-				 XTENSA_MPU_ACCESS_P_RW_U_RW,
-				 NULL);
+				 XTENSA_MPU_ACCESS_P_RW_U_RW);
 
 	/*
 	 * Probably this fails due to no more available slots in MPU map.

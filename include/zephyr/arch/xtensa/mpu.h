@@ -188,6 +188,13 @@ struct xtensa_mpu_map {
 	 * Array of MPU entries.
 	 */
 	struct xtensa_mpu_entry entries[XTENSA_MPU_NUM_ENTRIES];
+
+	/**
+	 * Index of the first entry in use.
+	 *
+	 * Entries below it are unused and have a zero start address.
+	 */
+	uint8_t first_enabled_idx;
 };
 
 /**

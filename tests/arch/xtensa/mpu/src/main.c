@@ -136,6 +136,9 @@ static void check_map(const struct xtensa_mpu_map *map)
 {
 	uint32_t first = first_used(map);
 
+	zassert_equal(map->first_enabled_idx, first, "first entry in use %u, recorded %u", first,
+		      map->first_enabled_idx);
+
 	for (uint32_t idx = 0U; idx < NUM_ENTRIES; idx++) {
 		const struct xtensa_mpu_entry *entry = &map->entries[idx];
 
