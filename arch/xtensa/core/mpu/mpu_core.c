@@ -14,6 +14,7 @@
 #include <zephyr/arch/xtensa/mpu.h>
 #include <zephyr/linker/linker-defs.h>
 #include <zephyr/sys/__assert.h>
+#include <zephyr/sys/barrier.h>
 #include <zephyr/sys/math_extras.h>
 #include <zephyr/sys/util_macro.h>
 
@@ -568,13 +569,15 @@ static inline void mpu_map_write(struct xtensa_mpu_map *map)
 	 * configuration with regard to ordering.
 	 */
 	for (entry = 0; entry < XTENSA_MPU_NUM_ENTRIES; entry++) {
-		__asm__ volatile("wptlb %0, %1\n\t" : : "a"(entry), "a"(0));
+		xtensa_mpu_entry_write((uint32_t)entry, 0U);
 	}
 
 	for (entry = XTENSA_MPU_NUM_ENTRIES - 1; entry >= 0; entry--) {
-		__asm__ volatile("wptlb %0, %1\n\t"
-				 : : "a"(map->entries[entry].at), "a"(map->entries[entry].as));
+		xtensa_mpu_entry_write(map->entries[entry].at.raw, map->entries[entry].as.raw);
 	}
+
+	/* Make the new map effective for instruction fetches. */
+	barrier_isync_fence_full();
 
 	k_spin_unlock(&xtensa_mpu_lock, key);
 }

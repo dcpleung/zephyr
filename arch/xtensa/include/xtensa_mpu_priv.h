@@ -192,6 +192,33 @@ static ALWAYS_INLINE uint32_t xtensa_pptlb_probe(uintptr_t addr)
 }
 
 /**
+ * @brief Write one MPU entry to hardware.
+ *
+ * If an instruction fetch is in progress in the segment being written,
+ * WPTLB must be preceded by a MEMW in the same 8-byte aligned fetch group.
+ * The jump to an 8-byte aligned address puts both 3-byte instructions in
+ * the same group. This is the sequence used by the Xtensa HAL.
+ *
+ * Changes are not guaranteed to take effect for instruction fetches until
+ * an ISYNC is executed.
+ *
+ * @param at Value for the AT operand of WPTLB: segment index, access rights
+ *           and memory type.
+ * @param as Value for the AS operand of WPTLB: start address and enable bit.
+ */
+static ALWAYS_INLINE void xtensa_mpu_entry_write(uint32_t at, uint32_t as)
+{
+	__asm__ volatile("j 1f\n\t"
+			 ".align 8\n\t"
+			 "1:\n\t"
+			 "memw\n\t"
+			 "wptlb %0, %1\n\t"
+			 :
+			 : "a"(at), "a"(as)
+			 : "memory");
+}
+
+/**
  * @name MPU entry internal helper functions.
  *
  * @{
