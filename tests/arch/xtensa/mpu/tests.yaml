@@ -1,0 +1,14 @@
+# SPDX-FileCopyrightText: Copyright The Zephyr Project Contributors
+# SPDX-License-Identifier: Apache-2.0
+
+tests:
+  arch.xtensa.mpu:
+    arch_allow: xtensa
+    filter: CONFIG_XTENSA_MPU and CONFIG_USERSPACE
+    platform_allow:
+      - qemu_xtensa/sample_controller32/mpu
+    integration_platforms:
+      - qemu_xtensa/sample_controller32/mpu
+    tags:
+      - kernel
+      - userspace
