@@ -8,7 +8,6 @@
 #include <string.h>
 
 #include <zephyr/kernel.h>
-#include <zephyr/spinlock.h>
 #include <zephyr/toolchain.h>
 #include <zephyr/arch/xtensa/arch_inlines.h>
 #include <zephyr/arch/xtensa/mpu.h>
@@ -51,9 +50,6 @@ static struct xtensa_mpu_map *xtensa_mpu_loaded_map;
  * all entries, including those programmed by the reset code.
  */
 static uint8_t xtensa_mpu_hw_first_idx;
-
-/** Make sure write to the MPU region is atomic. */
-static struct k_spinlock xtensa_mpu_lock;
 
 /*
  * Additional information about the MPU maps: foreground and background
@@ -542,14 +538,18 @@ out:
 /**
  * Write the MPU map to hardware.
  *
+ * Interrupts must be locked, so the MPU is not left half programmed for a
+ * context switch or another write. All callers have them locked already:
+ * boot code, context switch code, user mode entry, and memory domain
+ * operations under z_mem_domain_lock.
+ *
  * @param map Pointer to foreground MPU map.
  */
 static inline void mpu_map_write(struct xtensa_mpu_map *map)
 {
 	int entry;
-	k_spinlock_key_t key;
 
-	key = k_spin_lock(&xtensa_mpu_lock);
+	__ASSERT_NO_MSG(!arch_cpu_irqs_are_enabled());
 
 	/*
 	 * Clear MPU entries first, then write MPU entries in reverse order.
@@ -587,8 +587,6 @@ static inline void mpu_map_write(struct xtensa_mpu_map *map)
 	barrier_isync_fence_full();
 
 	xtensa_mpu_loaded_map = map;
-
-	k_spin_unlock(&xtensa_mpu_lock, key);
 }
 
 #ifdef CONFIG_USERSPACE
