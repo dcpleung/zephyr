@@ -605,6 +605,23 @@ void xtensa_mpu_thread_map_write(struct k_thread *thread)
 
 	mpu_map_write(map);
 }
+
+/**
+ * Reprogram the MPU if a map is the map in use.
+ *
+ * The MPU holds the map of the running thread. This must be called after
+ * editing a map so the hardware does not keep a stale copy of it.
+ *
+ * @param map Pointer to the edited MPU map.
+ */
+static void mpu_map_sync(struct xtensa_mpu_map *map)
+{
+	struct k_thread *cur_thread = _current_cpu->current;
+
+	if (cur_thread->arch.mpu_map == map) {
+		xtensa_mpu_thread_map_write(cur_thread);
+	}
+}
 #endif /* CONFIG_USERSPACE */
 
 /**
@@ -914,10 +931,14 @@ int arch_mem_domain_thread_add(struct k_thread *thread)
 
 	/*
 	 * Need to switch to new MPU map if this is the current
-	 * running thread.
+	 * running thread. Otherwise, the running thread may be using
+	 * one of the maps edited above.
 	 */
 	if (thread == _current_cpu->current) {
 		xtensa_mpu_thread_map_write(thread);
+	} else if (is_migration) {
+		mpu_map_sync(&domain->arch.mpu_map);
+		mpu_map_sync(old_map);
 	}
 
 	return ret;
@@ -958,7 +979,11 @@ int arch_mem_domain_thread_remove(struct k_thread *thread)
 	ret = mpu_map_region_restore(&domain->arch.mpu_map,
 				     thread->stack_info.start, stack_end_addr);
 
-	xtensa_mpu_thread_map_write(thread);
+	/*
+	 * The thread is not necessarily the running one, e.g. when it is
+	 * being aborted by a thread in another domain.
+	 */
+	mpu_map_sync(&domain->arch.mpu_map);
 
 out:
 	return ret;
