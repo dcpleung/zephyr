@@ -388,10 +388,14 @@ static int mpu_map_region_add(struct xtensa_mpu_map *map,
 							&idx_e);
 		}
 
-		/* One or both have no exact match. Need to find free slots. */
-		if ((entry_slot_s == NULL) || (entry_slot_e == NULL)) {
-			uint8_t needed = ((entry_slot_s == NULL) ? 1 : 0) +
-					 ((entry_slot_e == NULL) ? 1 : 0);
+		/*
+		 * One or both have no exact match. Need to find free slots.
+		 * The end of memory never needs an entry.
+		 */
+		bool need_e = (end_addr != END_OF_MEMORY_ADDR) && (entry_slot_e == NULL);
+
+		if ((entry_slot_s == NULL) || need_e) {
+			uint8_t needed = ((entry_slot_s == NULL) ? 1 : 0) + (need_e ? 1 : 0);
 
 			/* Check if there are enough empty slots. */
 			if (first_enabled_idx < needed) {
@@ -714,6 +718,46 @@ static uint32_t find_boot_permission(const uintptr_t start, const uintptr_t end)
 }
 
 /**
+ * Make sure a region can be added to an MPU map without failing.
+ *
+ * Adding a region needs a free entry for each of its boundaries not
+ * already marked by an entry. This consolidates the map until there are
+ * enough free entries, which does not change the permissions it describes.
+ *
+ * @param[in,out] map Pointer to MPU map.
+ * @param[in] start_addr Start address of the region.
+ * @param[in] end_addr End address of the region.
+ *
+ * @retval true A region with these boundaries can be added to the map.
+ * @retval false There are not enough free entries.
+ */
+static bool mpu_map_reserve(struct xtensa_mpu_map *map, uintptr_t start_addr, uintptr_t end_addr)
+{
+	uint8_t idx;
+
+	do {
+		uint8_t needed = 0U;
+
+		if (find_exact_entry(map->entries, start_addr, map->first_enabled_idx, &idx) ==
+		    NULL) {
+			needed++;
+		}
+
+		if ((end_addr != END_OF_MEMORY_ADDR) &&
+		    (find_exact_entry(map->entries, end_addr, map->first_enabled_idx, &idx) ==
+		     NULL)) {
+			needed++;
+		}
+
+		if (map->first_enabled_idx >= needed) {
+			return true;
+		}
+	} while (consolidate_entries(map->entries, &map->first_enabled_idx));
+
+	return false;
+}
+
+/**
  * Restore permissions of a memory region in the MPU map.
  *
  * This restores the permissions of a memory region back to what is
@@ -898,17 +942,25 @@ int arch_mem_domain_thread_add(struct k_thread *thread)
 	 */
 	if (is_migration) {
 		/*
+		 * Removing the stack from the old map below must not fail, or
+		 * the old domain would keep access to it. Make room for it
+		 * first, so a failure leaves the thread in its old domain.
+		 */
+		if (!mpu_map_reserve(old_map, thread->stack_info.start, stack_end_addr)) {
+			ret = -ENOSPC;
+			goto fail;
+		}
+
+		/*
 		 * Add stack to new domain's MPU map. This fails if there are
 		 * no more available slots in the map, in which case the thread
-		 * must keep running with its old map. A failed attempt may
-		 * have consolidated the new map, which does not change the
-		 * permissions it describes.
+		 * must keep running with its old map.
 		 */
 		ret = mpu_map_region_add(&domain->arch.mpu_map,
 					 thread->stack_info.start, stack_end_addr,
 					 XTENSA_MPU_ACCESS_P_RW_U_RW);
 		if (ret != 0) {
-			goto out;
+			goto fail;
 		}
 	}
 
@@ -920,10 +972,9 @@ int arch_mem_domain_thread_add(struct k_thread *thread)
 		 * "adding" a new memory region to the map
 		 * as this carves a hole in the existing map.
 		 *
-		 * This only fails if consolidation has removed the entries
-		 * marking the stack boundaries and no slot is left to add
-		 * them back. The thread is a member of the new domain
-		 * nonetheless, so this is not reported to the caller.
+		 * There is room for it, see above. Should it fail anyway, the
+		 * thread is a member of the new domain nonetheless, so this is
+		 * not reported to the caller.
 		 */
 		ret = mpu_map_region_restore(old_map,
 					     thread->stack_info.start, stack_end_addr);
@@ -943,7 +994,16 @@ int arch_mem_domain_thread_add(struct k_thread *thread)
 		mpu_map_sync(old_map);
 	}
 
-out:
+	return ret;
+
+fail:
+	/*
+	 * Consolidation may have rewritten the maps, without changing the
+	 * permissions they describe. Keep the hardware in step anyway.
+	 */
+	mpu_map_sync(&domain->arch.mpu_map);
+	mpu_map_sync(old_map);
+
 	return ret;
 }
 

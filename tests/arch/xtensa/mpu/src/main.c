@@ -544,6 +544,82 @@ ZTEST(xtensa_mpu, test_move_thread_fails_keeps_domain)
 	zassert_equal(user_var, 127U, "user thread did not complete");
 }
 
+/**
+ * @brief Verify that a thread stays in its domain when its old map is full.
+ *
+ * @details
+ * Moving a user thread takes its stack out of the map of its old domain,
+ * which needs a free entry when consolidation has merged the stack with an
+ * adjacent region of the same permissions.
+ *
+ * Test steps:
+ * - Move a user thread into a domain, and add a user read-write partition
+ *   right after its stack.
+ * - Fill the map of that domain until no entry is free, so consolidation
+ *   merges the stack with the partition.
+ * - Try to move the thread into another domain.
+ *
+ * Expected result:
+ * - Moving the thread fails with -ENOSPC and leaves it a member of its
+ *   domain, with its stack accessible in that domain's map only.
+ */
+ZTEST(xtensa_mpu, test_move_thread_old_map_full_keeps_domain)
+{
+	static struct k_thread thread;
+	static K_THREAD_STACK_DEFINE(stack, 1024);
+	static struct k_mem_domain old_domain;
+	static struct k_mem_domain new_domain;
+	const struct xtensa_mpu_map *old_map = &old_domain.arch.mpu_map;
+	uintptr_t base = find_background_area(BG_AREA_SIZE);
+	uintptr_t stack_start;
+	uintptr_t stack_end;
+	struct k_mem_partition part;
+	int ret = 0;
+
+	if (base == 0U) {
+		ztest_test_skip();
+	}
+
+	zassert_equal(k_mem_domain_init(&old_domain, 0, NULL), 0, "cannot init domain");
+	zassert_equal(k_mem_domain_init(&new_domain, 0, NULL), 0, "cannot init domain");
+
+	/* Never started: only its memory domain configuration matters */
+	k_thread_create(&thread, stack, K_THREAD_STACK_SIZEOF(stack), user_entry, NULL, NULL, NULL,
+			0, K_USER, K_FOREVER);
+
+	stack_start = thread.stack_info.start;
+	stack_end = stack_start + thread.stack_info.size;
+	if (((stack_start % ALIGN_SZ) != 0U) || ((stack_end % ALIGN_SZ) != 0U)) {
+		ztest_test_skip();
+	}
+
+	zassert_equal(k_mem_domain_add_thread(&old_domain, &thread), 0,
+		      "cannot add thread to domain");
+
+	init_part(&part, stack_end, ALIGN_SZ, K_MEM_PARTITION_P_RW_U_RW);
+	zassert_equal(k_mem_domain_add_partition(&old_domain, &part), 0, "cannot add partition");
+
+	fill_until_enospc(&old_domain, base);
+
+	/* Use up any entry left with partitions needing a single one */
+	for (uint32_t i = 0U;
+	     (ret == 0) && (old_domain.num_partitions < CONFIG_MAX_DOMAIN_PARTITIONS); i++) {
+		init_part(&part, base - ((i + 1U) * ALIGN_SZ), ALIGN_SZ,
+			  ((i % 2U) == 0U) ? K_MEM_PARTITION_P_RW_U_RW : K_MEM_PARTITION_P_RO_U_RO);
+		ret = k_mem_domain_add_partition(&old_domain, &part);
+	}
+	zassert_equal(ret, -ENOSPC, "MPU map not full");
+	zassert_is_null(entry_exact(old_map, stack_end), "stack end not merged");
+
+	zassert_equal(k_mem_domain_add_thread(&new_domain, &thread), -ENOSPC,
+		      "moving thread out of full domain did not fail");
+	zassert_equal_ptr(thread.mem_domain_info.mem_domain, &old_domain);
+	zassert_equal_ptr(thread.arch.mpu_map, old_map);
+	zassert_equal(rights_at(old_map, stack_start), XTENSA_MPU_ACCESS_P_RW_U_RW);
+	zassert_not_equal(rights_at(&new_domain.arch.mpu_map, stack_start),
+			  XTENSA_MPU_ACCESS_P_RW_U_RW);
+}
+
 static void *xtensa_mpu_setup(void)
 {
 	zassert_equal(k_mem_domain_init(&ref_domain, 0, NULL), 0, "cannot init domain");
